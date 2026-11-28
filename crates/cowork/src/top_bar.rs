@@ -134,7 +134,24 @@ impl Cowork {
             })
             .collect::<Vec<_>>();
         // A sliding avatar paints last, so it stays visible while it moves.
+        // Chips are a later pass: the next avatar in the stack would cover a
+        // chip that lived inside the previous avatar.
         avatars.sort_by_key(|(sliding, index, _)| (*sliding, *index));
+        let mut chips = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &participant)| {
+                let chip = thread.typing_chip(participant)?;
+                let motion = thread.slot_motion(participant, now);
+                let sliding = motion.is_some_and(|motion| motion.sliding);
+                Some((
+                    sliding,
+                    index,
+                    typing_chip_layer(participant, chip, index, motion, reduce_motion, cx),
+                ))
+            })
+            .collect::<Vec<_>>();
+        chips.sort_by_key(|(sliding, index, _)| (*sliding, *index));
         let avatars_width = AVATAR_SIZE + AVATAR_STEP * (visible.len().saturating_sub(1) as f32);
 
         Some(
@@ -147,11 +164,16 @@ impl Cowork {
                 .occlude()
                 .child(
                     div()
-                        .w(px(avatars_width))
+                        // The last chip hangs 2px past the last circle. The box
+                        // includes that so a clipping ancestor does not cut it.
+                        // Overflow stays visible (GPUI's default): the 2px below
+                        // the circle paints into the bar, which has room.
+                        .w(px(avatars_width + CHIP_OVERHANG_X))
                         .h(px(AVATAR_SIZE))
                         .flex_none()
                         .relative()
-                        .children(avatars.into_iter().map(|(_, _, avatar)| avatar)),
+                        .children(avatars.into_iter().map(|(_, _, avatar)| avatar))
+                        .children(chips.into_iter().map(|(_, _, chip)| chip)),
                 )
                 .when(hidden > 0, |this| {
                     this.child(
@@ -219,7 +241,6 @@ impl Cowork {
                     .border_2()
                     .border_color(cx.theme().title_bar),
             )
-            .children(chip.and_then(|chip| typing_chip(participant, chip, cx)))
             .id(SharedString::from(format!(
                 "participant-{}",
                 participant.as_uuid()
@@ -231,6 +252,8 @@ impl Cowork {
             })
             .when(typing, |this| {
                 let name = name.clone();
+                // `Window::prepaint_tooltip` anchors the tooltip to the pointer,
+                // not the element, so it cannot be centered under the avatar.
                 this.tooltip(move |window, cx| {
                     Tooltip::new(format!("{name} is typing")).build(window, cx)
                 })
@@ -244,32 +267,75 @@ const AVATAR_OVERLAP: f32 = 6.;
 const AVATAR_STEP: f32 = AVATAR_SIZE - AVATAR_OVERLAP;
 const CHIP_WIDTH: f32 = 12.;
 const CHIP_HEIGHT: f32 = 8.;
-/// The chip's far corner stays inside the 24px circle. At a right inset of 3
-/// and a bottom inset of 5 that corner is (21, 19), about 11.4px from the
-/// center, short of the radius.
-const CHIP_INSET_RIGHT: f32 = 3.;
-const CHIP_INSET_BOTTOM: f32 = 5.;
+/// How far the chip hangs past the circle's bounding box. Its center then
+/// sits by the bottom-right corner, with about half the pill outside the disc.
+const CHIP_OVERHANG_X: f32 = 2.;
+const CHIP_OVERHANG_Y: f32 = 2.;
 const CHIP_FILL: u32 = 0x27272a;
+const CHIP_RING: u32 = 0x18181b;
 const CHIP_DOT: u32 = 0xd4d4d8;
 const DOT_PERIOD: Duration = Duration::from_millis(1200);
 const DOT_STAGGER: Duration = Duration::from_millis(150);
 
-fn typing_chip(
+/// Top-left of the chip in the stack, for an avatar whose left edge is `slot_x`.
+fn chip_origin(slot_x: f32) -> (f32, f32) {
+    (
+        slot_x + AVATAR_SIZE - CHIP_WIDTH + CHIP_OVERHANG_X,
+        AVATAR_SIZE - CHIP_HEIGHT + CHIP_OVERHANG_Y,
+    )
+}
+
+fn typing_chip_layer(
+    participant: ParticipantId,
+    chip: crate::thread::typing::TypingChip,
+    index: usize,
+    motion: Option<crate::thread::typing::SlotMotion>,
+    reduce_motion: bool,
+    cx: &gpui::App,
+) -> AnyElement {
+    // A one-shot under reduced motion jumps to its end, which would hide a
+    // fade-out for the whole fade. Omit the chip instead.
+    if chip.fading && reduce_motion {
+        return div().into_any_element();
+    }
+    let slot_to = motion.map(|motion| motion.to).unwrap_or(index as f32) * AVATAR_STEP;
+    let slot_from = motion.map(|motion| motion.from).unwrap_or(index as f32) * AVATAR_STEP;
+    let generation = motion.map(|motion| motion.generation).unwrap_or(0);
+    let sliding = motion.is_some_and(|motion| motion.sliding) && !reduce_motion;
+    let (to_x, _) = chip_origin(slot_to);
+    let (from_x, _) = chip_origin(slot_from);
+    // The chip is positioned against this shell, which slides with the avatar.
+    // Painting it after every avatar keeps the overhang above the next circle.
+    let shell = div()
+        .absolute()
+        .top_0()
+        .child(typing_chip_face(participant, chip, cx));
+    if !sliding || (to_x - from_x).abs() < 0.5 {
+        return shell.left(px(to_x)).into_any_element();
+    }
+    shell
+        .with_animation(
+            SharedString::from(format!(
+                "typing-chip-slot-{}-{generation}",
+                participant.as_uuid()
+            )),
+            Animation::new(STACK_SLIDE).with_easing(ease_out_quint()),
+            move |shell, delta| shell.left(px(from_x + (to_x - from_x) * delta)),
+        )
+        .into_any_element()
+}
+
+fn typing_chip_face(
     participant: ParticipantId,
     chip: crate::thread::typing::TypingChip,
     cx: &gpui::App,
-) -> Option<AnyElement> {
-    // A one-shot under reduced motion jumps to its end, which would hide a
-    // fade-out for the whole fade. Omit the chip instead.
-    if chip.fading && cx.reduce_motion() {
-        return None;
-    }
+) -> AnyElement {
     let reduce_motion = cx.reduce_motion();
-    let ring = cx.theme().title_bar;
-    let body = div()
+    let (_, top) = chip_origin(0.);
+    let face = div()
         .absolute()
-        .right(px(CHIP_INSET_RIGHT))
-        .bottom(px(CHIP_INSET_BOTTOM))
+        .top(px(top))
+        .left_0()
         .w(px(CHIP_WIDTH))
         .h(px(CHIP_HEIGHT))
         .flex()
@@ -279,26 +345,20 @@ fn typing_chip(
         .gap(px(2.))
         .rounded_full()
         .border_1()
-        .border_color(ring)
+        .border_color(rgb(CHIP_RING))
         .bg(rgb(CHIP_FILL))
         .debug_selector(|| "typing-chip".to_owned())
         .children((0..3).map(|index| typing_dot(index, reduce_motion)));
-    if reduce_motion {
-        return Some(body.into_any_element());
+    if !chip.fading {
+        return face.into_any_element();
     }
-    let fading = chip.fading;
-    Some(
-        body.with_animation(
-            SharedString::from(format!(
-                "typing-fade-{}-{}",
-                participant.as_uuid(),
-                chip.epoch
-            )),
-            Animation::new(TYPING_FADE),
-            move |body, delta| body.opacity(if fading { 1. - delta } else { delta }),
-        )
-        .into_any_element(),
+    let epoch = chip.epoch;
+    face.with_animation(
+        SharedString::from(format!("typing-fade-{epoch}-{}", participant.as_uuid())),
+        Animation::new(TYPING_FADE),
+        |face, delta| face.opacity(1. - delta),
     )
+    .into_any_element()
 }
 
 fn typing_dot(index: usize, reduce_motion: bool) -> AnyElement {

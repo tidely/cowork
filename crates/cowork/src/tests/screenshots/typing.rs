@@ -35,24 +35,27 @@ pub(super) fn scene(context: &SceneContext) -> anyhow::Result<()> {
     // before taking the picture.
     stage.draw()?;
     stage.advance(std::time::Duration::from_millis(180));
-    stage.capture("1-one-typist")?;
+    let one = stage.frame()?;
+    save_avatar_crop(&stage, &one, &[ada.color()], "a-one-typist-4x")?;
 
     stage.update(|cowork, _, cx| {
         let thread = cowork.active_thread(cx).expect("the chat");
         thread.update(cx, |thread, cx| {
             thread.apply_for_test(named(bo, "Bo"), cx);
+            thread.note_remote_edit(bo, cx);
         });
     })?;
     stage.draw()?;
     stage.advance(std::time::Duration::from_millis(180));
-    let device = stage.frame()?;
-    save_chip_crops(&stage, &device, ada.color())?;
-    stage.capture("3-typist-in-front")?;
+    let two = stage.frame()?;
+    save_avatar_crop(&stage, &two, &[ada.color(), bo.color()], "b-two-typists-4x")?;
+    save_top_bar(&stage, &two)?;
+    stage.capture("window")?;
 
-    let (x, y) = avatar_center(&device, ada.color()).context("Ada's avatar in the top bar")?;
+    let (x, y) = avatar_center(&two, ada.color()).context("Ada's avatar in the top bar")?;
     // The renderer draws at scale 2; pointer coordinates are logical pixels.
     stage.hover(point(px(x as f32 / 2.), px(y as f32 / 2.)))?;
-    stage.capture("2-tooltip")?;
+    stage.capture("tooltip")?;
     Ok(())
 }
 
@@ -72,24 +75,47 @@ fn avatar_center(image: &RgbaImage, color: u32) -> Option<(u32, u32)> {
     Some((bounds.0 + bounds.2 / 2, bounds.1 + bounds.3 / 2))
 }
 
-fn save_chip_crops(stage: &super::Stage, image: &RgbaImage, color: u32) -> anyhow::Result<()> {
-    let (x, y, width, height) = color_bounds(image, color).context("Ada's avatar pixels")?;
-    // The circle's fill stops short of the border the chip overlaps, so the
-    // crop is padded past the color bounds.
-    let pad = 14;
-    let left = x.saturating_sub(pad);
-    let top = y.saturating_sub(pad);
-    let right = (x + width + pad).min(image.width());
-    let bottom = (y + height + pad).min(image.height());
-    let crop = image::imageops::crop_imm(image, left, top, right - left, bottom - top).to_image();
-    stage.save_image("4-chip-2x", &crop)?;
+fn save_top_bar(stage: &super::Stage, image: &RgbaImage) -> anyhow::Result<()> {
+    // 36px bar at scale 2, plus a little of the window so a hung chip is in frame.
+    let height = (36 * 2 + 16).min(image.height());
+    let bar = image::imageops::crop_imm(image, 0, 0, image.width(), height).to_image();
+    stage.save_image("top-bar", &bar)?;
+    Ok(())
+}
+
+fn save_avatar_crop(
+    stage: &super::Stage,
+    image: &RgbaImage,
+    colors: &[u32],
+    name: &str,
+) -> anyhow::Result<()> {
+    let mut bounds = colors
+        .iter()
+        .filter_map(|color| color_bounds(image, *color))
+        .reduce(|a, b| {
+            let x = a.0.min(b.0);
+            let y = a.1.min(b.1);
+            let right = (a.0 + a.2).max(b.0 + b.2);
+            let bottom = (a.1 + a.3).max(b.1 + b.3);
+            (x, y, right - x, bottom - y)
+        })
+        .context("avatar pixels in the top bar")?;
+    // The chip hangs past the fill the color search finds.
+    let pad = 22;
+    let left = bounds.0.saturating_sub(pad);
+    let top = bounds.1.saturating_sub(pad);
+    let right = (bounds.0 + bounds.2 + pad).min(image.width());
+    let bottom = (bounds.1 + bounds.3 + pad).min(image.height());
+    bounds = (left, top, right - left, bottom - top);
+    let crop = image::imageops::crop_imm(image, bounds.0, bounds.1, bounds.2, bounds.3).to_image();
+    // The frame is already scale 2. Nearest-neighbor ×2 is a 4x view of the layout.
     let enlarged = image::imageops::resize(
         &crop,
         crop.width() * 2,
         crop.height() * 2,
         image::imageops::FilterType::Nearest,
     );
-    stage.save_image("4-chip-4x", &enlarged)?;
+    stage.save_image(name, &enlarged)?;
     Ok(())
 }
 
