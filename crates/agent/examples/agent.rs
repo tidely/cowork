@@ -11,8 +11,8 @@ use std::sync::Arc;
 use agent::tool::{Tool, ToolCall, ToolCapabilities, ToolDescriptor, ToolError};
 use agent::{
     Agent, AgentBuilder, AgentDefinition, AgentHost, ApprovalDecision, CallAuthorization,
-    ConfigurationChange, Decision, DynamicToolChange, Entry, EventKind, Origin, Request,
-    RequestKind,
+    ConfigurationChange, Configure, Decision, DynamicToolChange, DynamicTools, Entry, EventKind,
+    Origin, ResolveApproval,
 };
 use agent::{
     Ollama,
@@ -228,11 +228,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "  [approval] {tool} needs {access:?} access; allowing it for this run"
                     );
-                    let decision = RequestKind::ResolveApproval {
+                    let _ = handle.post(ResolveApproval {
+                        source: "user".into(),
                         call: call.id,
                         decision: ApprovalDecision::AllowForRun,
-                    };
-                    let _ = handle.post(Request::new("user".into(), decision));
+                    });
                 }
                 EventKind::MessageCommitted {
                     entry:
@@ -261,10 +261,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configuration doesn't change the prompt prefix; the model hears about
     // the new policy in a context note before its next request.
     agent
-        .send(RequestKind::Configure(ConfigurationChange::Permissions(
-            NotePolicy { auto_write: true },
-        )))
-        .await?;
+        .handle()
+        .request(Configure {
+            source: "user".into(),
+            change: ConfigurationChange::Permissions(NotePolicy { auto_write: true }),
+        })
+        .await??;
     ask(
         &agent,
         "Save another note that says \"Call the dentist\" with write_note. Reply with just OK.",
@@ -273,8 +275,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A dynamic tool never changes the request's tools.
     agent
-        .send(RequestKind::DynamicTools(DynamicToolChange::add(WordCount)))
-        .await?;
+        .handle()
+        .request(DynamicTools {
+            source: "user".into(),
+            change: DynamicToolChange::add(WordCount),
+        })
+        .await??;
     ask(
         &agent,
         "Call search_tools with the query \"count words\". Then use call_tool to run the tool \

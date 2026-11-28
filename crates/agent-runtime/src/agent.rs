@@ -9,9 +9,10 @@ use language_model::{LanguageModelProvider, ToolCallId};
 use tool_runtime::{Tool, ToolError};
 
 use crate::{
-    AgentDefinition, AgentEvent, AgentHost, AgentSession, BasicHost, Compaction, CompactionError,
-    CompactionPolicy, Configuration, ContextSection, Conversation, PromptError, Reply, Request,
-    RequestError, RequestKind, Response, Sampling, SessionError, SessionHandle, SessionResult,
+    AgentDefinition, AgentEvent, AgentHost, AgentSession, BasicHost, Compact, CompactError,
+    Compaction, CompactionError, CompactionPolicy, Configuration, ContextSection, Conversation,
+    DeliveryError, PromptError, Reply, Sampling, SessionError, SessionHandle, SessionResult,
+    Shutdown,
     persistence::{JsonlLog, LogError, StoredSource, record::StoredEvent},
     tools::HostRegistry,
 };
@@ -23,7 +24,9 @@ pub enum AgentError {
     #[error(transparent)]
     Prompt(#[from] PromptError),
     #[error(transparent)]
-    Request(#[from] RequestError),
+    Delivery(#[from] DeliveryError),
+    #[error(transparent)]
+    Compact(#[from] CompactError),
     #[error(transparent)]
     Tool(#[from] ToolError),
     #[error(transparent)]
@@ -329,33 +332,29 @@ impl<H: AgentHost> Agent<H> {
             .await?)
     }
 
-    /// Sends a request from this agent's own source.
-    pub async fn send(&self, kind: RequestKind<H>) -> Result<Response<H>, AgentError> {
-        Ok(self
-            .handle
-            .send(Request::new(self.source.clone(), kind))
-            .await?)
-    }
-
     pub async fn compact(&self) -> Result<CompactionOutcome, AgentError> {
-        match self.send(RequestKind::Compact { run: None }).await {
-            Ok(Response::Compacted(compaction)) => {
-                Ok(CompactionOutcome::Applied(Box::new(compaction)))
-            }
-            Ok(_) => unreachable!("compaction answers with its result"),
-            Err(AgentError::Request(RequestError::Compaction(
+        match self
+            .handle
+            .request(Compact {
+                source: self.source.clone(),
+                run: None,
+            })
+            .await?
+        {
+            Ok(compaction) => Ok(CompactionOutcome::Applied(Box::new(compaction))),
+            Err(CompactError::Failed(
                 error @ (CompactionError::NothingToCompact | CompactionError::NotSmaller),
-            ))) => Ok(CompactionOutcome::Unchanged(error)),
-            Err(error) => Err(error),
+            )) => Ok(CompactionOutcome::Unchanged(error)),
+            Err(error) => Err(error.into()),
         }
     }
 
     /// Stops accepting work, settles the active run, and flushes and joins
     /// logging even if the driver failed. Background write errors surface here.
     pub async fn close(mut self) -> Result<SessionResult<H>, AgentError> {
-        let _ = self
-            .handle
-            .post(Request::new(self.source.clone(), RequestKind::Shutdown));
+        let _ = self.handle.post(Shutdown {
+            source: self.source.clone(),
+        });
         let result = self
             .driver
             .take()
@@ -379,9 +378,9 @@ impl<H: AgentHost> Agent<H> {
 impl<H: AgentHost> Drop for Agent<H> {
     fn drop(&mut self) {
         if self.driver.is_some() {
-            let _ = self
-                .handle
-                .post(Request::new(self.source.clone(), RequestKind::Shutdown));
+            let _ = self.handle.post(Shutdown {
+                source: self.source.clone(),
+            });
         }
     }
 }

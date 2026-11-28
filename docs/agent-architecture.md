@@ -148,10 +148,10 @@ What stays out of the definition:
 
 ### Requests
 
-The session is driven only by requests. A request has a source and a kind, and
+The session is driven only by commands. Each command carries a source, and
 inputs carry their own `InputId`. The source is host-defined: a participant, a
 schedule, a webhook, a parent agent, or an extension. It travels with
-everything the request produces: inbox entries, conversation entries, the run it
+everything the command produces: inbox entries, conversation entries, the run it
 starts, and the authorization of every tool call in that run.
 
 - **Inputs** are model-visible and go through `agent_input::Inbox`, which owns
@@ -173,10 +173,10 @@ typed data until the session commits them, then render as user content, so a
 source can't make its text privileged. `inputs_committed` lets the host update
 state that later tool calls rely on without racing the event stream.
 
-The host checks authority in `admit`, using the source, before the session acts
-on a request. For example, only the thread's host may resolve an approval, and
-text written by a subagent's model may never interrupt. The inbox and session
-assume whatever reaches them was admitted.
+The host checks authority in `admit`, using the source and which action, before
+the session acts. For example, only the thread's host may resolve an approval,
+and text written by a subagent's model may never interrupt. The inbox and
+session assume whatever reaches them was admitted.
 
 The host is also where tools get their context: a tool whose `Context` is `T`
 registers when the host implements `AsRef<T>`. `BasicHost` covers single-user

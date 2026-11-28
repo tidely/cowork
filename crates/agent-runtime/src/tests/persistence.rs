@@ -46,8 +46,11 @@ async fn transcript_and_tool_elements_survive_compaction_and_model_context_file_
         .unwrap();
     let driver = session.run(|event| log.record(&event).unwrap());
     let controller = async move {
-        let send = |kind| handle.send(Request::new("human".into(), kind));
-        send(input("new task", Delivery::Queue)).await.unwrap();
+        handle
+            .request(input("new task", Delivery::Queue))
+            .await
+            .unwrap()
+            .unwrap();
         let request = recv(&mut requests).await;
         let events = vec![
             Ok(StreamEvent::Delta {
@@ -72,14 +75,19 @@ async fn transcript_and_tool_elements_survive_compaction_and_model_context_file_
                 .is_ok()
         );
         respond(recv(&mut requests).await, text("done"));
-        let compact = send(RequestKind::Compact { run: None });
+        let compact = handle.request(Compact {
+            source: "human".into(),
+            run: None,
+        });
         let answer = async {
             respond(recv(&mut requests).await, text("summary"));
         };
         let (compacted, ()) = futures::join!(compact, answer);
-        assert!(matches!(compacted, Ok(Response::Compacted(_))));
-        send(input("continue after compaction", Delivery::Queue))
+        assert!(matches!(compacted, Ok(Ok(_))));
+        handle
+            .request(input("continue after compaction", Delivery::Queue))
             .await
+            .unwrap()
             .unwrap();
         let next = recv(&mut requests).await;
         assert!(matches!(
@@ -144,11 +152,9 @@ async fn transcript_and_tool_elements_survive_compaction_and_model_context_file_
     let driver = session.run(|event| log.record(&event).unwrap());
     let controller = async move {
         handle
-            .send(Request::new(
-                "human".into(),
-                input("resumed", Delivery::Queue),
-            ))
+            .request(input("resumed", Delivery::Queue))
             .await
+            .unwrap()
             .unwrap();
         let request = recv(&mut requests).await;
         // Delivered context isn't stored: the resumed session tells it again.

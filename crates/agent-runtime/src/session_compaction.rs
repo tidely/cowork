@@ -126,7 +126,7 @@ impl<H: AgentHost> AgentSession<H> {
             Ok(compaction) => {
                 self.emit(EventKind::Compacted(compaction.clone()), emit);
                 for response in self.compaction_requests.drain(..) {
-                    let _ = response.send(Ok(Response::Compacted(compaction.clone())));
+                    let _ = response.send(Ok(compaction.clone()));
                 }
             }
             Err(error) => self.reject_compaction(error, emit),
@@ -151,7 +151,7 @@ impl<H: AgentHost> AgentSession<H> {
     fn reject_compaction(&mut self, error: CompactionError, emit: &mut impl FnMut(AgentEvent<H>)) {
         self.emit(EventKind::CompactionFailed(error.clone()), emit);
         for response in self.compaction_requests.drain(..) {
-            let _ = response.send(Err(RequestError::Compaction(error.clone())));
+            let _ = response.send(Err(error.clone().into()));
         }
     }
 }

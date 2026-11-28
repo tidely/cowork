@@ -98,7 +98,15 @@ async fn stopped_prompts_pause_the_queue_until_resumed() {
         assert!(prompt.as_mut().now_or_never().is_none());
         let request = recv(&mut requests).await;
         let run = agent.handle().snapshot().await.unwrap().run.unwrap();
-        agent.send(RequestKind::Stop { run }).await.unwrap();
+        agent
+            .handle()
+            .request(Stop {
+                source: "user".into(),
+                run,
+            })
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             prompt.await,
             Err(AgentError::Prompt(PromptError::Stopped(id))) if id == run
@@ -107,11 +115,16 @@ async fn stopped_prompts_pause_the_queue_until_resumed() {
     }
     assert!(matches!(
         agent.prompt("paused").await,
-        Err(AgentError::Prompt(PromptError::Request(
-            RequestError::Rejected(_)
-        )))
+        Err(AgentError::Prompt(PromptError::Input(InputError::Paused)))
     ));
-    agent.send(RequestKind::Resume).await.unwrap();
+    agent
+        .handle()
+        .request(Resume {
+            source: "user".into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
     let reply = prompt_and_answer(&agent, &mut requests, "resume", "resumed").await;
     assert_eq!(reply.text(), "resumed");
     agent.close().await.unwrap();
@@ -136,7 +149,7 @@ async fn compaction_distinguishes_unchanged_from_operational_failure() {
         .unwrap();
     assert!(matches!(
         result,
-        Err(AgentError::Request(RequestError::Compaction(
+        Err(AgentError::Compact(CompactError::Failed(
             CompactionError::Model(_)
         )))
     ));

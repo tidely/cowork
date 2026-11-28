@@ -43,19 +43,21 @@ and `.ask_otherwise()` open it up. `Agent::builder` uses it.
 
 ## Requests
 
-Everything that changes a session is a `Request { source, kind }` sent through a
-`SessionHandle`. `handle.send(request)` answers once the session has acted
-(`Compact` once the summary is applied); `handle.run(...)` queues an input and
-waits for the reply of the run that consumes it; `handle.post(request)` sends
-without waiting. `Agent::prompt` and `Agent::send` do the same with the agent's
-own source. Inputs follow the delivery semantics of
-[agent-input](../agent-input/README.md); `Stop { run }` pauses the queue until
-`Resume`.
+Everything that changes a session is a command struct sent through a
+`SessionHandle`. The command carries its source and implements `Action`; the
+reply type is that command's own result. `handle.request(command)` waits for
+the reply (`Compact` once the summary is applied); `handle.run(...)` queues an
+input and waits for the reply of the run that consumes it; `handle.post(command)`
+sends without waiting, for `Drop` and other synchronous callbacks. The reply
+receiver is dropped, so the session's `reply.send` returns `Err`.
+`Agent::prompt` and `Agent::compact` use the agent's own source. Inputs follow
+the delivery semantics of [agent-input](../agent-input/README.md); `Stop { run }`
+pauses the queue until `Resume`.
 
 Closing every handle drains accepted runnable work and returns the conversation
 plus any paused pending inputs. `Shutdown` stops the active run and returns
 retained work. Aborting the driver is hard teardown, without a terminal event. A
-dropped `send` future does not withdraw a request already sent.
+dropped `request` future does not withdraw a command already sent.
 
 Every accepted tool call gets one correlated result, including denied and
 undispatched calls; a stopped in-flight call's result says execution may have
