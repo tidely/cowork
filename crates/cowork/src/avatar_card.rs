@@ -99,6 +99,8 @@ struct ParticipantDetails {
     prompts: usize,
     comments: usize,
     joined_at: Option<SystemTime>,
+    /// A remote edit of theirs is still inside the typing hold or its fade.
+    typing: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,6 +128,7 @@ impl ParticipantDetails {
                 prompts: 0,
                 comments: 0,
                 joined_at: None,
+                typing: false,
             };
         };
         let here = thread.participants().contains(&participant);
@@ -174,6 +177,7 @@ impl ParticipantDetails {
             comments,
             // Someone's own join is not news to them.
             joined_at: if you || !here { None } else { times.joined_at },
+            typing: !you && thread.typing_chip(participant).is_some(),
         }
     }
 }
@@ -292,8 +296,11 @@ fn render_participant(
         });
     let status = match &details.status {
         Status::You => "You".to_owned(),
+        Status::Adding(name) if details.typing => format!("Adding {name} · Typing"),
         Status::Adding(name) => format!("Adding {name}"),
+        Status::InDraft if details.typing => "In the draft · Typing".to_owned(),
         Status::InDraft => "In the draft".to_owned(),
+        Status::Here if details.typing => "Here now · Typing".to_owned(),
         Status::Here => "Here now".to_owned(),
         Status::Left(at) => match at.and_then(|at| time_ago(at, now)) {
             Some(ago) => format!("Left {ago}"),

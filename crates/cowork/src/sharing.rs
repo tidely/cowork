@@ -469,8 +469,10 @@ impl Cowork {
             }
             protocol::CollaboratorMessage::DraftUpdate { generation, update } => {
                 thread
-                    .update(cx, |thread, _| {
-                        thread.apply_collaborator_update(participant, generation, update)
+                    .update(cx, |thread, cx| -> anyhow::Result<()> {
+                        thread.apply_collaborator_update(participant, generation, update)?;
+                        thread.note_observed_edit(cx);
+                        Ok(())
                     })
                     .with_context(|| format!("Invalid draft update from {participant:?}."))?;
                 cx.notify();
@@ -905,7 +907,11 @@ impl Cowork {
                     protocol::HostMessage::PermissionDenied(denied) => Some(denied.clone()),
                     _ => None,
                 };
-                if let Err(error) = thread.update(cx, |thread, cx| thread.try_apply(event, cx)) {
+                if let Err(error) = thread.update(cx, |thread, cx| -> anyhow::Result<()> {
+                    thread.try_apply(event, cx)?;
+                    thread.note_observed_edit(cx);
+                    Ok(())
+                }) {
                     eprintln!("closed shared thread after invalid event from host: {error:#}");
                     break;
                 }

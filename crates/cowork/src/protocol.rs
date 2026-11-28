@@ -45,7 +45,7 @@ pub(crate) const ATTACHMENT_CHUNK_SIZE: usize = 64 * 1024;
 /// [`CollaboratorMessage::Join`] and [`HostMessage::Rejected`] must never
 /// change: each keeps its variant index, and `Join` keeps the version as its
 /// only field.
-pub(crate) const PROTOCOL_VERSION: u32 = 39;
+pub(crate) const PROTOCOL_VERSION: u32 = 40;
 
 /// A request from a collaborator to the host.
 ///
@@ -222,7 +222,13 @@ pub(crate) enum HostMessage {
     /// host's machine, and their paths would reveal how it is laid out.
     ProjectFoldersChanged(Vec<String>),
     ProjectModeChanged(ProjectMode),
-    DraftUpdate(Vec<u8>),
+    /// A Yrs update. `author` is the participant whose edit it is. Host
+    /// bookkeeping (submitting, removing an empty item) leaves it empty so
+    /// replicas do not show that change as typing.
+    DraftUpdate {
+        author: Option<uuid::Bytes>,
+        update: Vec<u8>,
+    },
     Presence {
         participant: uuid::Bytes,
         presence: Presence,
@@ -1027,7 +1033,10 @@ mod tests {
                 profile: Profile::default(),
             },
             HostMessage::ModelSelected(sample_model()),
-            HostMessage::DraftUpdate(vec![4, 5, 6]),
+            HostMessage::DraftUpdate {
+                author: Some([1; 16]),
+                update: vec![4, 5, 6],
+            },
             HostMessage::DraftReset {
                 generation: 7,
                 state: vec![7, 8, 9],
