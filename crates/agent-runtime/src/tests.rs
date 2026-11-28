@@ -127,8 +127,8 @@ impl AgentHost for Host {
     type Access = Access;
     type Permissions = Mode;
 
-    fn admit(&self, request: &Request<Self>) -> Result<(), String> {
-        if request.source == "intruder" {
+    fn admit(&self, source: &Self::Source, _action: ActionKind) -> Result<(), String> {
+        if source == "intruder" {
             Err("not a participant".into())
         } else {
             Ok(())
@@ -298,8 +298,27 @@ impl Harness {
         }
     }
 
-    async fn request(&self, kind: RequestKind<Host>) -> Result<Response<Host>, RequestError> {
-        self.handle.send(Request::new("human".into(), kind)).await
+    async fn request<A>(&self, action: A) -> A::Reply
+    where
+        A: actor_handle::Action + Kind,
+        Mailbox<Host>: From<actor_handle::Envelope<Sourced<Host, A>>>,
+    {
+        self.from("human", action).await
+    }
+
+    async fn from<A>(&self, source: &str, action: A) -> A::Reply
+    where
+        A: actor_handle::Action + Kind,
+        Mailbox<Host>: From<actor_handle::Envelope<Sourced<Host, A>>>,
+    {
+        self.handle
+            .request(Sourced {
+                source: source.into(),
+                action,
+            })
+            .await
+            .expect("session is open")
+            .expect("admitted")
     }
 
     async fn submit(&self, text: &str, delivery: Delivery) {
@@ -311,7 +330,7 @@ impl Harness {
     }
 
     async fn finish(self) -> (SessionResult<Host>, Vec<AgentEvent<Host>>) {
-        let _ = self.request(RequestKind::Shutdown).await;
+        let _ = self.request(shutdown_command()).await;
         let result = tokio::time::timeout(WAIT, self.task)
             .await
             .unwrap()
@@ -336,13 +355,37 @@ fn policy() -> Policy {
     }
 }
 
-fn input(text: &str, delivery: Delivery) -> RequestKind<Host> {
-    RequestKind::Input {
+fn input(text: &str, delivery: Delivery) -> SubmitInput<Host> {
+    submitted(text, delivery, policy())
+}
+
+fn as_source<A>(source: &str, action: A) -> Sourced<Host, A> {
+    Sourced {
+        source: source.into(),
+        action,
+    }
+}
+
+fn submitted(text: &str, delivery: Delivery, policy: Policy) -> SubmitInput<Host> {
+    SubmitInput {
         id: InputId::new(),
         payload: text.into(),
         delivery,
-        policy: policy(),
+        policy,
+        completion: None,
     }
+}
+
+fn stop_run(run: RunId) -> Stop {
+    Stop { run }
+}
+
+fn shutdown_command() -> Shutdown {
+    Shutdown
+}
+
+fn approval(call: ToolCallId, decision: ApprovalDecision) -> ResolveApproval {
+    ResolveApproval { call, decision }
 }
 
 fn reply(content: Vec<Content>, reason: FinishReason) -> Message {
@@ -459,32 +502,13 @@ async fn tools_steering_and_replay_share_one_ordered_conversation() {
     assert_eq!(invocation.call.id, call.id);
     // The tool receives exactly the access it computed and authorization allowed.
     assert_eq!(invocation.call.access, Access("project".into()));
-    let obsolete = RequestKind::Input {
-        id: InputId::new(),
-        payload: "obsolete".into(),
-        delivery: Delivery::Steer,
-        policy: Policy {
-            lifetime: Lifetime::ProducerBound,
-            ..policy()
-        },
-    };
+    let mut obsolete = submitted("obsolete", Delivery::Steer, policy());
+    obsolete.policy.lifetime = Lifetime::ProducerBound;
+    harness.from("timer", obsolete).await.unwrap();
+    let withdrawn = harness.from("timer", SourceClosed::new()).await;
+    assert_eq!(withdrawn.inputs.len(), 1);
     harness
-        .handle
-        .send(Request::new("timer".into(), obsolete))
-        .await
-        .unwrap();
-    let withdrawn = harness
-        .handle
-        .send(Request::new("timer".into(), RequestKind::SourceClosed))
-        .await
-        .unwrap();
-    assert!(matches!(withdrawn, Response::Withdrawn(withdrawn) if withdrawn.inputs.len() == 1));
-    harness
-        .handle
-        .send(Request::new(
-            "parent".into(),
-            input("steer", Delivery::Interject),
-        ))
+        .from("parent", submitted("steer", Delivery::Interject, policy()))
         .await
         .unwrap();
     let control = invocation.call.control.clone();
@@ -568,14 +592,15 @@ async fn host_admission_refuses_requests_before_the_session_acts_on_them() {
     let harness = Harness::start(session, handle);
     let refused = harness
         .handle
-        .send(Request::new(
-            "intruder".into(),
-            input("take over", Delivery::Interrupt),
+        .request(as_source(
+            "intruder",
+            submitted("take over", Delivery::Interrupt, policy()),
         ))
-        .await;
+        .await
+        .expect("session is open");
     assert_eq!(
         refused.unwrap_err(),
-        RequestError::Rejected("not a participant".into())
+        AdmissionError::Rejected("not a participant".into())
     );
     assert_eq!(harness.handle.snapshot().await.unwrap().pending_inputs, 0);
     harness.finish().await;
@@ -594,7 +619,7 @@ async fn stop_during_startup_drops_local_work_and_preserves_queued_inputs() {
     let request = recv(&mut requests).await;
     let run = harness.run().await;
     harness.submit("later", Delivery::Queue).await;
-    harness.request(RequestKind::Stop { run }).await.unwrap();
+    harness.request(stop_run(run)).await.unwrap();
     harness
         .event(|kind| {
             matches!(
@@ -611,11 +636,8 @@ async fn stop_during_startup_drops_local_work_and_preserves_queued_inputs() {
     assert!(snapshot.paused);
     assert_eq!(snapshot.pending_inputs, 1);
     assert_eq!(
-        harness
-            .request(RequestKind::Stop { run })
-            .await
-            .unwrap_err(),
-        RequestError::State(agent_input::StateError::StaleRun)
+        harness.request(stop_run(run)).await.unwrap_err(),
+        StopError::StaleRun
     );
     let (result, events) = harness.finish().await;
     assert_eq!(result.pending.len(), 1);
@@ -660,11 +682,8 @@ async fn interrupt_settles_running_and_undispatched_calls_before_successor() {
     }
     assert_eq!(messages[5].content, vec![Content::text("urgent")]);
     assert_eq!(
-        harness
-            .request(RequestKind::Stop { run: old_run })
-            .await
-            .unwrap_err(),
-        RequestError::State(agent_input::StateError::StaleRun)
+        harness.request(stop_run(old_run)).await.unwrap_err(),
+        StopError::StaleRun
     );
     respond(request, text("done"));
     harness
@@ -733,19 +752,13 @@ async fn approvals_park_calls_until_resolved_and_run_grants_cover_repeats() {
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         harness
-            .request(RequestKind::ResolveApproval {
-                call: other.id.clone(),
-                decision: ApprovalDecision::AllowOnce,
-            })
+            .request(approval(other.id.clone(), ApprovalDecision::AllowOnce))
             .await
             .unwrap_err(),
-        RequestError::NoApproval(other.id.clone())
+        ResolveApprovalError::NoApproval(other.id.clone())
     );
     harness
-        .request(RequestKind::ResolveApproval {
-            call: first.id,
-            decision: ApprovalDecision::AllowForRun,
-        })
+        .request(approval(first.id, ApprovalDecision::AllowForRun))
         .await
         .unwrap();
     assert!(recv(&mut invocations).await.response.send(done()).is_ok());
@@ -759,10 +772,10 @@ async fn approvals_park_calls_until_resolved_and_run_grants_cover_repeats() {
     };
     assert_eq!(third.id, other.id);
     harness
-        .request(RequestKind::ResolveApproval {
-            call: third.id,
-            decision: ApprovalDecision::Deny("not that folder".into()),
-        })
+        .request(approval(
+            third.id,
+            ApprovalDecision::Deny("not that folder".into()),
+        ))
         .await
         .unwrap();
     let request = recv(&mut requests).await;
@@ -795,17 +808,17 @@ async fn stop_while_approval_pending_never_dispatches_and_refuses_late_answers()
         .event(|kind| matches!(kind, EventKind::ApprovalRequested { .. }))
         .await;
     let run = harness.run().await;
-    harness.request(RequestKind::Stop { run }).await.unwrap();
+    harness.request(stop_run(run)).await.unwrap();
     harness
         .event(|kind| matches!(kind, EventKind::RunFinished { .. }))
         .await;
     let late = harness
-        .request(RequestKind::ResolveApproval {
-            call: pending.id.clone(),
-            decision: ApprovalDecision::AllowOnce,
-        })
+        .request(approval(pending.id.clone(), ApprovalDecision::AllowOnce))
         .await;
-    assert_eq!(late.unwrap_err(), RequestError::NoApproval(pending.id));
+    assert_eq!(
+        late.unwrap_err(),
+        ResolveApprovalError::NoApproval(pending.id)
+    );
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
     let (result, _) = harness.finish().await;
     assert!(result.conversation.is_settled());
@@ -940,8 +953,10 @@ async fn queue_drains_after_handles_close_and_step_limit_pauses_remaining_work()
     let task = tokio::spawn(session.run(|_| {}));
     for text in ["one", "two"] {
         handle
-            .send(Request::new("human".into(), input(text, Delivery::Queue)))
+            .request(as_source("human", input(text, Delivery::Queue)))
             .await
+            .unwrap()
+            .unwrap()
             .unwrap();
     }
     drop(handle);
@@ -961,11 +976,10 @@ async fn queue_drains_after_handles_close_and_step_limit_pauses_remaining_work()
     } = fixture(Mode::Allow);
     let mut harness = Harness::start(session, handle);
     harness
-        .request(RequestKind::Configure(ConfigurationChange::MaxSteps(
-            NonZeroUsize::new(1).unwrap(),
-        )))
-        .await
-        .unwrap();
+        .request(Configure {
+            change: ConfigurationChange::MaxSteps(NonZeroUsize::new(1).unwrap()),
+        })
+        .await;
     harness.submit("one", Delivery::Queue).await;
     let request = recv(&mut requests).await;
     harness.submit("two", Delivery::Queue).await;
@@ -1005,24 +1019,23 @@ async fn final_message_callback_can_admit_steering_before_terminal_commit() {
         {
             injected = true;
             commands
-                .post(Request::new(
-                    "parent".into(),
-                    input("one more", Delivery::Steer),
+                .post(as_source(
+                    "parent",
+                    submitted("one more", Delivery::Steer, policy()),
                 ))
                 .unwrap();
         }
         if matches!(event.kind, EventKind::RunFinished { .. }) {
             commands
-                .post(Request::new("human".into(), RequestKind::Shutdown))
+                .post(as_source("human", shutdown_command()))
                 .unwrap();
         }
     }));
     handle
-        .send(Request::new(
-            "human".into(),
-            input("begin", Delivery::Queue),
-        ))
+        .request(as_source("human", input("begin", Delivery::Queue)))
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
     respond(recv(&mut requests).await, text("first answer"));
     let next = recv(&mut requests).await;
@@ -1033,6 +1046,24 @@ async fn final_message_callback_can_admit_steering_before_terminal_commit() {
     respond(next, text("second answer"));
     let result = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
     assert_eq!(result.conversation.entries().len(), 5);
+}
+
+#[tokio::test]
+async fn post_after_shutdown_finds_the_actor_closed() {
+    let Fixture {
+        session, handle, ..
+    } = fixture(Mode::Allow);
+    let harness = Harness::start(session, handle);
+    let handle = harness.handle.clone();
+    harness.request(shutdown_command()).await;
+    tokio::time::timeout(WAIT, harness.task)
+        .await
+        .expect("driver settles")
+        .unwrap();
+    assert!(matches!(
+        handle.post(as_source("human", Resume)),
+        Err(DeliveryError::ActorClosed)
+    ));
 }
 
 #[test]

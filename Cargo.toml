@@ -29,6 +29,7 @@ disallowed_types = "deny"
 
 [workspace.dependencies]
 provider-sse = { path = "crates/provider-sse" }
+actor-handle = { path = "crates/actor-handle" }
 agent = { path = "crates/agent" }
 agent-input = { path = "crates/agent-input" }
 agent-runtime = { path = "crates/agent-runtime" }

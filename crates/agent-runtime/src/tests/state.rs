@@ -54,20 +54,18 @@ async fn requests_are_assembled_from_definition_configuration_and_conversation()
         .await;
 
     harness
-        .request(RequestKind::Configure(ConfigurationChange::Sampling(
-            Sampling {
+        .request(Configure {
+            change: ConfigurationChange::Sampling(Sampling {
                 temperature: Some(0.2),
                 ..Sampling::default()
-            },
-        )))
-        .await
-        .unwrap();
+            }),
+        })
+        .await;
     harness
-        .request(RequestKind::Configure(ConfigurationChange::Permissions(
-            Mode::Deny,
-        )))
-        .await
-        .unwrap();
+        .request(Configure {
+            change: ConfigurationChange::Permissions(Mode::Deny),
+        })
+        .await;
     harness.submit("second", Delivery::Queue).await;
     let second = recv(&mut requests).await;
     assert_eq!(second.request.temperature, Some(0.2));
@@ -87,16 +85,13 @@ async fn requests_are_assembled_from_definition_configuration_and_conversation()
 
     let replaced = AgentDefinition::new(LanguageModel::new("other")).instructions("system");
     let response = harness
-        .request(RequestKind::ReplaceDefinition {
+        .request(ReplaceDefinition {
             definition: replaced,
             provider: None,
         })
         .await
         .unwrap();
-    assert!(matches!(
-        response,
-        Response::DefinitionReplaced(DefinitionRevision(1))
-    ));
+    assert!(matches!(response, DefinitionRevision(1)));
     harness.submit("third", Delivery::Queue).await;
     let third = recv(&mut requests).await;
     assert_eq!(third.model.id, "other");
@@ -168,14 +163,18 @@ async fn dynamic_tools_are_found_with_search_and_run_through_call_tool() {
     } = fixture(Mode::Ask);
     let mut harness = Harness::start(session, handle);
     harness
-        .request(RequestKind::DynamicTools(DynamicToolChange::add(Echo)))
+        .request(DynamicTools {
+            change: DynamicToolChange::add(Echo),
+        })
         .await
         .unwrap();
     assert!(matches!(
         harness
-            .request(RequestKind::DynamicTools(DynamicToolChange::add(Work)))
+            .request(DynamicTools {
+                change: DynamicToolChange::add(Work),
+            })
             .await,
-        Err(RequestError::Rejected(reason)) if reason.contains("offered directly")
+        Err(DynamicToolsError::AlreadyOffered { .. })
     ));
     harness.submit("use echo", Delivery::Queue).await;
     let first = recv(&mut requests).await;
@@ -222,10 +221,7 @@ async fn dynamic_tools_are_found_with_search_and_run_through_call_tool() {
     };
     assert_eq!((tool.as_str(), access), ("echo", Access("nothing".into())));
     harness
-        .request(RequestKind::ResolveApproval {
-            call: call.id,
-            decision: ApprovalDecision::AllowOnce,
-        })
+        .request(approval(call.id, ApprovalDecision::AllowOnce))
         .await
         .unwrap();
     let third = recv(&mut requests).await;
@@ -245,9 +241,9 @@ async fn dynamic_tools_are_found_with_search_and_run_through_call_tool() {
     answer_with(&mut harness, third, "done").await;
 
     harness
-        .request(RequestKind::DynamicTools(DynamicToolChange::Remove(
-            "echo".into(),
-        )))
+        .request(DynamicTools {
+            change: DynamicToolChange::Remove("echo".into()),
+        })
         .await
         .unwrap();
     harness.submit("again", Delivery::Queue).await;
@@ -277,9 +273,11 @@ async fn sessions_without_dynamic_tools_offer_only_their_own() {
     let mut harness = Harness::start(session.without_dynamic_tools(), handle);
     assert!(matches!(
         harness
-            .request(RequestKind::DynamicTools(DynamicToolChange::add(Echo)))
+            .request(DynamicTools {
+                change: DynamicToolChange::add(Echo),
+            })
             .await,
-        Err(RequestError::Rejected(_))
+        Err(DynamicToolsError::Unavailable)
     ));
     harness.submit("hello", Delivery::Queue).await;
     let request = recv(&mut requests).await;

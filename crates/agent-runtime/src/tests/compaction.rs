@@ -216,11 +216,10 @@ async fn automatic_compaction_keeps_steering_during_summary() {
         Phase::Compacting
     );
     harness
-        .handle
-        .send(Request::new(
-            "parent".into(),
-            input("steer during summary", Delivery::Steer),
-        ))
+        .from(
+            "parent",
+            submitted("steer during summary", Delivery::Steer, policy()),
+        )
         .await
         .unwrap();
     respond(
@@ -284,11 +283,9 @@ async fn manual_compaction_failures_preserve_context_and_do_not_fail_the_session
         let commands = harness.handle.clone();
         let compact = tokio::spawn(async move {
             commands
-                .send(Request::new(
-                    "human".into(),
-                    RequestKind::Compact { run: None },
-                ))
+                .request(as_source("human", Compact { run: None }))
                 .await
+                .expect("session is open")
         });
         let request = recv(&mut requests).await;
         if reason == "transport" {
@@ -316,7 +313,7 @@ async fn manual_compaction_failures_preserve_context_and_do_not_fail_the_session
         }
         assert!(matches!(
             tokio::time::timeout(WAIT, compact).await.unwrap().unwrap(),
-            Err(RequestError::Compaction(_))
+            Ok(Err(_))
         ));
         assert_eq!(harness.handle.snapshot().await.unwrap().phase, Phase::Idle);
         let (result, _) = harness.finish().await;
@@ -344,16 +341,10 @@ async fn a_compaction_requested_for_an_ended_run_is_refused() {
     harness
         .event(|kind| matches!(kind, EventKind::RunFinished { .. }))
         .await;
-    let answer = tokio::time::timeout(
-        WAIT,
-        harness.request(RequestKind::Compact { run: Some(run) }),
-    )
-    .await
-    .expect("refused without sampling a summary");
-    assert!(matches!(
-        answer,
-        Err(RequestError::Compaction(CompactionError::Cancelled))
-    ));
+    let answer = tokio::time::timeout(WAIT, harness.request(Compact { run: Some(run) }))
+        .await
+        .expect("refused without sampling a summary");
+    assert!(matches!(answer, Err(CompactionError::Cancelled)));
     assert_eq!(harness.handle.snapshot().await.unwrap().phase, Phase::Idle);
     let (result, events) = harness.finish().await;
     assert!(requests.try_recv().is_err(), "no summary was sampled");
@@ -379,7 +370,7 @@ async fn stop_during_summary_cancels_it_without_a_context_transition() {
     harness.submit("new request", Delivery::Queue).await;
     let request = recv(&mut requests).await;
     let run = harness.run().await;
-    harness.request(RequestKind::Stop { run }).await.unwrap();
+    harness.request(stop_run(run)).await.unwrap();
     harness
         .event(|kind| {
             matches!(

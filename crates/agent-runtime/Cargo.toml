@@ -8,6 +8,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+actor-handle.workspace = true
 agent-input.workspace = true
 language-model.workspace = true
 tool-runtime.workspace = true

@@ -14,6 +14,7 @@ mod request;
 mod session;
 mod tools;
 
+pub use actor_handle::DeliveryError;
 pub use agent::{Agent, AgentBuilder, AgentError, CompactionOutcome};
 pub use compaction::{Compaction, CompactionError, CompactionPlan, CompactionPolicy};
 pub use configuration::{Configuration, ConfigurationChange, Sampling};
@@ -21,13 +22,16 @@ pub use context::{ContextSection, SessionView};
 pub use conversation::{Conversation, ConversationError, Entry, Origin};
 pub use definition::{AgentDefinition, DefinitionRevision};
 pub use host::{
-    AgentHost, BasicHost, CallAuthorization, Decision, Grant, RenderInput, ToolPermissions,
+    ActionKind, AgentHost, BasicHost, CallAuthorization, Decision, Grant, RenderInput,
+    ToolPermissions,
 };
 pub use request::{
-    ApprovalDecision, PromptError, Reply, Request, RequestError, RequestKind, Response,
-    SessionHandle, Snapshot,
+    AdmissionError, ApprovalDecision, Compact, Configure, DynamicTools, DynamicToolsError,
+    EditInput, InputError, Kind, Mailbox, MoveInput, PromptError, ReadSnapshot, RedirectInput,
+    RemoveInput, ReplaceDefinition, ReplaceDefinitionError, Reply, ResolveApproval,
+    ResolveApprovalError, Resume, SessionHandle, Shutdown, Snapshot, SourceClosed, Sourced, Stop,
+    StopError, SubmitInput,
 };
-pub(crate) use request::{Command, CompletionResponder, Responder};
 pub use session::{
     AgentEvent, AgentSession, DiscardReason, EventKind, Phase, RunError, SessionError,
     SessionResult,

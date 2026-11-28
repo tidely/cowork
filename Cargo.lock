@@ -184,6 +184,7 @@ dependencies = [
 name = "agent-runtime"
 version = "0.1.0"
 dependencies = [
+ "actor-handle",
  "agent-input",
  "futures",
  "language-model",

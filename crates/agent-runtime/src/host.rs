@@ -7,7 +7,27 @@ use agent_input::Input;
 use language_model::Content;
 use tool_runtime::ToolDescriptor;
 
-use crate::{Request, tools::BUILTIN_TOOLS};
+use crate::tools::BUILTIN_TOOLS;
+
+/// Which command a source is asking to perform. `admit` sees this and the
+/// source, not the command payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    SubmitInput,
+    EditInput,
+    RemoveInput,
+    RedirectInput,
+    MoveInput,
+    SourceClosed,
+    Stop,
+    Resume,
+    Compact,
+    Shutdown,
+    ReplaceDefinition,
+    Configure,
+    DynamicTools,
+    ResolveApproval,
+}
 
 /// Model-visible input before the session commits it. Rendered at commit,
 /// always as user content, so no source can make its text privileged.
@@ -76,9 +96,10 @@ pub trait AgentHost: Send + Sync + Sized + 'static {
     /// The live permission state, part of the session's configuration.
     type Permissions: Clone + Debug + Send + Sync + 'static;
 
-    /// Whether this source may make this request. Called before the session
-    /// acts on anything; an error rejects the request with that reason.
-    fn admit(&self, _request: &Request<Self>) -> Result<(), String> {
+    /// Whether this source may perform `action`. Called before the session
+    /// acts; an error rejects the command with that reason. Payloads stay on
+    /// the command: a host that distinguishes actions uses [`ActionKind`].
+    fn admit(&self, _source: &Self::Source, _action: ActionKind) -> Result<(), String> {
         Ok(())
     }
 

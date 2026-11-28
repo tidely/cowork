@@ -3,8 +3,9 @@ use std::{
     sync::Arc,
 };
 
+use actor_handle::{Action, Envelope};
 use agent_input::{
-    Admission, Delivery, DeliveryId, Inbox, Input, InputId, RunId, RunOutcome, Signal,
+    Admission, Delivery, DeliveryId, Inbox, Input, InputId, RunId, RunOutcome, Signal, StateError,
 };
 use futures::{
     FutureExt, StreamExt,
@@ -18,16 +19,19 @@ use language_model::{
 use tool_runtime::{CallControl, ToolError, ToolErrorKind, ToolProgress, TypedToolOutput};
 
 use crate::{
-    AgentDefinition, AgentHost, ApprovalDecision, Command, Compaction, CompactionError,
-    CompletionResponder, Configuration, ConfigurationChange, Conversation, ConversationError,
-    DefinitionRevision, DynamicToolChange, Entry, Grant, Origin, PromptError, RenderInput, Reply,
-    Request, RequestError, RequestKind, Responder, Response, SessionHandle, Snapshot,
+    AdmissionError, AgentDefinition, AgentHost, ApprovalDecision, Compact, Compaction,
+    CompactionError, Configuration, ConfigurationChange, Conversation, ConversationError,
+    DefinitionRevision, DynamicToolChange, DynamicTools, DynamicToolsError, Entry, Grant,
+    InputError, Kind, Mailbox, Origin, PromptError, RenderInput, ReplaceDefinition,
+    ReplaceDefinitionError, Reply, ResolveApproval, ResolveApprovalError, SessionHandle, Snapshot,
+    StopError, SubmitInput,
     context::{
         self, ContextSection, ContextUpdate, DynamicToolsSection, ErasedSection, ModelSection,
         SessionView, ToolPolicySection,
     },
     executor::{self, CallScope, ExecutionEvent},
     model,
+    request::{CompactResponder, CompletionResponder, Sourced},
     tools::{BUILTIN_TOOLS, HostRegistry, ToolSnapshot},
 };
 
@@ -228,13 +232,13 @@ pub struct AgentSession<H: AgentHost> {
     sections: Vec<Box<dyn ErasedSection<H>>>,
     conversation: Conversation<H::Source>,
     inbox: Inbox<H::Source, H::Input>,
-    commands: mpsc::UnboundedReceiver<Command<H>>,
+    commands: mpsc::UnboundedReceiver<Mailbox<H>>,
     active: Option<Active<H>>,
     work: Option<BoxStream<'static, WorkEvent<H::Access>>>,
     sequence: u64,
     closing: bool,
     compacting: Option<Compacting>,
-    compaction_requests: Vec<Responder<H>>,
+    compaction_requests: Vec<CompactResponder>,
     last_compaction_attempt: Option<(usize, usize)>,
     pending_completions: HashMap<InputId, CompletionResponder>,
     /// Results settled while restoring, reported once the driver starts.
@@ -264,7 +268,7 @@ impl<H: AgentHost> AgentSession<H> {
         }
         let dynamic = HostRegistry::<H>::default();
         let tools = ToolSnapshot::new(&registry, true, dynamic.clone());
-        let (commands, receiver) = mpsc::unbounded();
+        let (handle, receiver) = SessionHandle::open();
         Ok((
             Self {
                 host,
@@ -294,7 +298,7 @@ impl<H: AgentHost> AgentSession<H> {
                 pending_completions: HashMap::new(),
                 recovered: Vec::new(),
             },
-            SessionHandle { commands },
+            handle,
         ))
     }
 
@@ -452,240 +456,306 @@ impl<H: AgentHost> AgentSession<H> {
         }
     }
 
-    fn command(&mut self, command: Command<H>, emit: &mut impl FnMut(AgentEvent<H>)) {
+    fn command(&mut self, command: Mailbox<H>, emit: &mut impl FnMut(AgentEvent<H>)) {
         match command {
-            Command::Snapshot(response) => {
-                let _ = response.send(Snapshot {
-                    run: self.inbox.run(),
-                    phase: if self.compacting.is_some() {
-                        Phase::Compacting
-                    } else {
-                        self.active
-                            .as_ref()
-                            .map_or(Phase::Idle, |active| active.phase)
-                    },
-                    paused: self.inbox.is_paused(),
-                    pending_inputs: self.inbox.pending().count(),
-                    committed_entries: self.conversation.entries().len(),
-                    revision: self.revision,
+            Mailbox::ReadSnapshot(envelope) => {
+                let _ = envelope.reply.send(self.snapshot_now());
+            }
+            Mailbox::SubmitInput(envelope) => {
+                self.gated(envelope, emit, |session, source, message, emit| {
+                    session.submit_input(source, message, emit)
                 });
             }
-            Command::Request {
-                request,
-                response,
-                completion,
-            } => {
-                if self.closing {
-                    let _ = response.send(Err(RequestError::Closed));
-                    return;
-                }
-                if let Err(reason) = self.host.admit(&request) {
-                    let _ = response.send(Err(RequestError::Rejected(reason)));
-                    return;
-                }
-                let Request { source, kind } = *request;
-                if let RequestKind::Compact { run } = kind {
-                    if run.is_some() && run != self.active.as_ref().map(|active| active.id) {
-                        let _ = response
-                            .send(Err(RequestError::Compaction(CompactionError::Cancelled)));
-                        return;
+            Mailbox::EditInput(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, _emit| {
+                    session.inbox.edit(message.id, message.payload)
+                });
+            }
+            Mailbox::RemoveInput(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, emit| {
+                    let input = session.inbox.remove(message.id)?;
+                    session.discard(vec![input.clone()], DiscardReason::Removed, emit);
+                    session.release_waiting(emit);
+                    Ok(input)
+                });
+            }
+            Mailbox::RedirectInput(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, emit| {
+                    let admitted = session.inbox.redirect(message.id, message.delivery)?;
+                    if let Some(completion) = session.pending_completions.remove(&message.id) {
+                        session.bind_completion(message.id, admitted.location, completion);
                     }
-                    // Answered when the summary is applied or fails.
-                    self.compaction_requests.push(response);
-                    return;
-                }
-                let result = self.request(source, kind, completion, emit);
-                let _ = response.send(result);
+                    session.wake_waits();
+                    if let Some(discarded) = &admitted.discarded {
+                        session.discard(vec![discarded.clone()], DiscardReason::Fallback, emit);
+                    }
+                    session.release_waiting(emit);
+                    Ok(admitted)
+                });
+            }
+            Mailbox::MoveInput(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, _emit| {
+                    session.inbox.move_before(message.id, message.before)
+                });
+            }
+            Mailbox::SourceClosed(envelope) => {
+                self.gated(envelope, emit, |session, source, _action, emit| {
+                    let withdrawn = session.inbox.producer_closed(&source);
+                    session.discard(withdrawn.inputs.clone(), DiscardReason::SourceClosed, emit);
+                    session.release_waiting(emit);
+                    withdrawn
+                });
+            }
+            Mailbox::Stop(envelope) => {
+                self.gated(
+                    envelope,
+                    emit,
+                    |session, _source, message, _emit| match session.inbox.stop(message.run) {
+                        Ok(()) => Ok(()),
+                        Err(StateError::StaleRun) => Err(StopError::StaleRun),
+                        Err(error) => Err(StopError::State(error)),
+                    },
+                );
+            }
+            Mailbox::Resume(envelope) => {
+                self.gated(envelope, emit, |session, _source, _action, _emit| {
+                    session.inbox.resume();
+                });
+            }
+            Mailbox::Compact(envelope) => self.compact_command(envelope),
+            Mailbox::Shutdown(envelope) => {
+                self.gated(envelope, emit, |session, _source, _action, emit| {
+                    session.closing = true;
+                    session.commands.close();
+                    session.cancel_compaction(emit);
+                    let withdrawn = session.inbox.shutdown();
+                    session.discard(withdrawn.inputs, DiscardReason::Shutdown, emit);
+                });
+            }
+            Mailbox::ReplaceDefinition(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, emit| {
+                    session.replace_definition(message, emit)
+                });
+            }
+            Mailbox::Configure(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, emit| {
+                    session.emit(
+                        EventKind::ConfigurationChanged(message.change.clone()),
+                        emit,
+                    );
+                    session.configuration.apply(message.change);
+                });
+            }
+            Mailbox::DynamicTools(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, emit| {
+                    session.change_dynamic_tools(message, emit)
+                });
+            }
+            Mailbox::ResolveApproval(envelope) => {
+                self.gated(envelope, emit, |session, _source, message, _emit| {
+                    session.resolve_approval(message)
+                });
             }
         }
     }
 
-    fn request(
+    fn snapshot_now(&self) -> Snapshot {
+        Snapshot {
+            run: self.inbox.run(),
+            phase: if self.compacting.is_some() {
+                Phase::Compacting
+            } else {
+                self.active
+                    .as_ref()
+                    .map_or(Phase::Idle, |active| active.phase)
+            },
+            paused: self.inbox.is_paused(),
+            pending_inputs: self.inbox.pending().count(),
+            committed_entries: self.conversation.entries().len(),
+            revision: self.revision,
+        }
+    }
+
+    /// Runs `body` only after the session is still open and the host admits
+    /// the source. Admission failure is the outer reply; `body` returns the
+    /// action's own reply. The source is passed in because the command no
+    /// longer stores it: [`SubmitInput`] records it, and `SourceClosed`
+    /// withdraws it.
+    fn gated<A, F>(
+        &mut self,
+        envelope: Envelope<Sourced<H, A>>,
+        emit: &mut F,
+        body: impl FnOnce(&mut Self, H::Source, A, &mut F) -> A::Reply,
+    ) where
+        A: Action + Kind,
+        F: FnMut(AgentEvent<H>),
+    {
+        let Envelope {
+            message: Sourced { source, action },
+            reply,
+        } = envelope;
+        let result = if self.closing {
+            Err(AdmissionError::Closed)
+        } else if let Err(reason) = self.host.admit(&source, A::KIND) {
+            Err(AdmissionError::Rejected(reason))
+        } else {
+            Ok(body(self, source, action, emit))
+        };
+        let _ = reply.send(result);
+    }
+
+    fn compact_command(&mut self, envelope: Envelope<Sourced<H, Compact>>) {
+        let Envelope {
+            message: Sourced { source, action },
+            reply,
+        } = envelope;
+        if self.closing {
+            let _ = reply.send(Err(AdmissionError::Closed));
+            return;
+        }
+        if let Err(reason) = self.host.admit(&source, Compact::KIND) {
+            let _ = reply.send(Err(AdmissionError::Rejected(reason)));
+            return;
+        }
+        if action.run.is_some() && action.run != self.active.as_ref().map(|active| active.id) {
+            let _ = reply.send(Ok(Err(CompactionError::Cancelled)));
+            return;
+        }
+        self.compaction_requests.push(reply);
+    }
+
+    fn submit_input(
         &mut self,
         source: H::Source,
-        kind: RequestKind<H>,
-        completion: Option<CompletionResponder>,
+        message: SubmitInput<H>,
         emit: &mut impl FnMut(AgentEvent<H>),
-    ) -> Result<Response<H>, RequestError> {
-        match kind {
-            RequestKind::Input {
-                id,
-                payload,
-                delivery,
-                policy,
-            } => {
-                if completion.is_some() && self.inbox.is_paused() {
-                    return Err(RequestError::Rejected(
-                        "session is paused; resume before requesting another run".into(),
-                    ));
-                }
-                let rendered = Message::new(Role::User, payload.render());
-                if rendered.content.is_empty() {
-                    return Err(RequestError::Rejected("input renders no content".into()));
-                }
-                rendered
-                    .validate()
-                    .map_err(|error| RequestError::Rejected(error.to_string()))?;
-                let input = Input {
-                    id,
-                    source: source.clone(),
-                    payload,
-                    policy,
-                };
-                let admitted = self
-                    .inbox
-                    .admit(input, delivery)
-                    .map_err(|rejected| RequestError::State(rejected.reason))?;
-                if let Some(completion) = completion {
-                    self.bind_completion(id, admitted.location, completion);
-                }
-                self.emit(
-                    EventKind::InputAdmitted {
-                        id,
-                        source,
-                        delivery,
-                        location: admitted.location,
-                    },
-                    emit,
-                );
-                self.wake_waits();
-                if let Some(discarded) = &admitted.discarded {
-                    self.discard(vec![discarded.clone()], DiscardReason::Fallback, emit);
-                }
-                Ok(Response::Admitted(admitted))
-            }
-            RequestKind::EditInput { id, payload } => {
-                self.inbox.edit(id, payload)?;
-                Ok(Response::Done)
-            }
-            RequestKind::RemoveInput { id } => {
-                let input = self.inbox.remove(id)?;
-                self.discard(vec![input.clone()], DiscardReason::Removed, emit);
-                self.release_waiting(emit);
-                Ok(Response::Removed(input))
-            }
-            RequestKind::RedirectInput { id, delivery } => {
-                let admitted = self.inbox.redirect(id, delivery)?;
-                if let Some(completion) = self.pending_completions.remove(&id) {
-                    self.bind_completion(id, admitted.location, completion);
-                }
-                self.wake_waits();
-                if let Some(discarded) = &admitted.discarded {
-                    self.discard(vec![discarded.clone()], DiscardReason::Fallback, emit);
-                }
-                self.release_waiting(emit);
-                Ok(Response::Admitted(admitted))
-            }
-            RequestKind::MoveInput { id, before } => {
-                self.inbox.move_before(id, before)?;
-                Ok(Response::Done)
-            }
-            RequestKind::SourceClosed => {
-                let withdrawn = self.inbox.producer_closed(&source);
-                self.discard(withdrawn.inputs.clone(), DiscardReason::SourceClosed, emit);
-                self.release_waiting(emit);
-                Ok(Response::Withdrawn(withdrawn))
-            }
-            RequestKind::Stop { run } => {
-                self.inbox.stop(run)?;
-                Ok(Response::Done)
-            }
-            RequestKind::Resume => {
-                self.inbox.resume();
-                Ok(Response::Done)
-            }
-            RequestKind::Compact { .. } => unreachable!("compaction requests are deferred"),
-            RequestKind::Shutdown => {
-                self.closing = true;
-                self.commands.close();
-                self.cancel_compaction(emit);
-                let withdrawn = self.inbox.shutdown();
-                self.discard(withdrawn.inputs, DiscardReason::Shutdown, emit);
-                Ok(Response::Done)
-            }
-            RequestKind::ReplaceDefinition {
-                definition,
-                provider,
-            } => {
-                definition
-                    .model
-                    .validate()
-                    .map_err(|error| RequestError::Rejected(error.to_string()))?;
-                self.definition = definition;
-                if let Some(provider) = provider {
-                    self.provider = provider;
-                }
-                self.revision.0 += 1;
-                let revision = self.revision;
-                self.emit(EventKind::DefinitionReplaced { revision }, emit);
-                Ok(Response::DefinitionReplaced(revision))
-            }
-            RequestKind::Configure(change) => {
-                self.emit(EventKind::ConfigurationChanged(change.clone()), emit);
-                self.configuration.apply(change);
-                Ok(Response::Done)
-            }
-            RequestKind::DynamicTools(change) => {
-                if !self.dynamic_tools {
-                    return Err(RequestError::Rejected(
-                        "the session has no dynamic tools".into(),
-                    ));
-                }
-                let event = match change {
-                    DynamicToolChange::Add(tool) => {
-                        let tool = tool_runtime::RegisteredTool::new(tool)
-                            .map_err(|error| RequestError::Rejected(error.message))?;
-                        let name = tool.descriptor.name().to_owned();
-                        if BUILTIN_TOOLS.contains(&name.as_str()) || self.registry.contains(&name) {
-                            return Err(RequestError::Rejected(format!(
-                                "{name} is already offered directly"
-                            )));
-                        }
-                        self.dynamic
-                            .insert(tool)
-                            .map_err(|error| RequestError::Rejected(error.message))?;
-                        EventKind::DynamicToolAdded(name)
-                    }
-                    DynamicToolChange::Remove(name) => {
-                        self.dynamic.remove(&name).ok_or_else(|| {
-                            RequestError::Rejected(format!("no dynamic tool named {name}"))
-                        })?;
-                        EventKind::DynamicToolRemoved(name)
-                    }
-                };
-                self.tools = Arc::new(ToolSnapshot::new(
-                    &self.registry,
-                    self.dynamic_tools,
-                    self.dynamic.clone(),
-                ));
-                self.emit(event, emit);
-                Ok(Response::Done)
-            }
-            RequestKind::ResolveApproval { call, decision } => {
-                let active = self
-                    .active
-                    .as_mut()
-                    .filter(|active| {
-                        active
-                            .approval
-                            .as_ref()
-                            .is_some_and(|pending| pending.call == call)
-                    })
-                    .ok_or(RequestError::NoApproval(call))?;
-                let pending = active.approval.take().expect("matched approval");
-                if decision == ApprovalDecision::AllowForRun {
-                    active.grants.push(Grant {
-                        tool: active
-                            .current_tool
-                            .clone()
-                            .expect("approval has a resolved tool"),
-                        access: pending.access,
-                    });
-                }
-                let _ = pending.respond.send(decision);
-                Ok(Response::Done)
-            }
+    ) -> Result<agent_input::Admitted<H::Source, H::Input>, InputError> {
+        let SubmitInput {
+            id,
+            payload,
+            delivery,
+            policy,
+            completion,
+        } = message;
+        if completion.is_some() && self.inbox.is_paused() {
+            return Err(InputError::Paused);
         }
+        let rendered = Message::new(Role::User, payload.render());
+        if rendered.content.is_empty() {
+            return Err(InputError::Empty);
+        }
+        rendered
+            .validate()
+            .map_err(|error| InputError::Invalid(error.to_string()))?;
+        let input = Input {
+            id,
+            source: source.clone(),
+            payload,
+            policy,
+        };
+        let admitted = self
+            .inbox
+            .admit(input, delivery)
+            .map_err(|rejected| InputError::State(rejected.reason))?;
+        if let Some(completion) = completion {
+            self.bind_completion(id, admitted.location, completion);
+        }
+        self.emit(
+            EventKind::InputAdmitted {
+                id,
+                source,
+                delivery,
+                location: admitted.location,
+            },
+            emit,
+        );
+        self.wake_waits();
+        if let Some(discarded) = &admitted.discarded {
+            self.discard(vec![discarded.clone()], DiscardReason::Fallback, emit);
+        }
+        Ok(admitted)
+    }
+
+    fn replace_definition(
+        &mut self,
+        message: ReplaceDefinition,
+        emit: &mut impl FnMut(AgentEvent<H>),
+    ) -> Result<DefinitionRevision, ReplaceDefinitionError> {
+        message
+            .definition
+            .model
+            .validate()
+            .map_err(|error| ReplaceDefinitionError::Invalid(error.to_string()))?;
+        self.definition = message.definition;
+        if let Some(provider) = message.provider {
+            self.provider = provider;
+        }
+        self.revision.0 += 1;
+        let revision = self.revision;
+        self.emit(EventKind::DefinitionReplaced { revision }, emit);
+        Ok(revision)
+    }
+
+    fn change_dynamic_tools(
+        &mut self,
+        message: DynamicTools<H>,
+        emit: &mut impl FnMut(AgentEvent<H>),
+    ) -> Result<(), DynamicToolsError> {
+        if !self.dynamic_tools {
+            return Err(DynamicToolsError::Unavailable);
+        }
+        let event = match message.change {
+            DynamicToolChange::Add(tool) => {
+                let tool = tool_runtime::RegisteredTool::new(tool)
+                    .map_err(|error| DynamicToolsError::Invalid(error.message))?;
+                let name = tool.descriptor.name().to_owned();
+                if BUILTIN_TOOLS.contains(&name.as_str()) || self.registry.contains(&name) {
+                    return Err(DynamicToolsError::AlreadyOffered { name });
+                }
+                self.dynamic
+                    .insert(tool)
+                    .map_err(|error| DynamicToolsError::Invalid(error.message))?;
+                EventKind::DynamicToolAdded(name)
+            }
+            DynamicToolChange::Remove(name) => {
+                self.dynamic
+                    .remove(&name)
+                    .ok_or_else(|| DynamicToolsError::Missing { name: name.clone() })?;
+                EventKind::DynamicToolRemoved(name)
+            }
+        };
+        self.tools = Arc::new(ToolSnapshot::new(
+            &self.registry,
+            self.dynamic_tools,
+            self.dynamic.clone(),
+        ));
+        self.emit(event, emit);
+        Ok(())
+    }
+
+    fn resolve_approval(&mut self, message: ResolveApproval) -> Result<(), ResolveApprovalError> {
+        let active = self
+            .active
+            .as_mut()
+            .filter(|active| {
+                active
+                    .approval
+                    .as_ref()
+                    .is_some_and(|pending| pending.call == message.call)
+            })
+            .ok_or_else(|| ResolveApprovalError::NoApproval(message.call.clone()))?;
+        let pending = active.approval.take().expect("matched approval");
+        if message.decision == ApprovalDecision::AllowForRun {
+            active.grants.push(Grant {
+                tool: active
+                    .current_tool
+                    .clone()
+                    .expect("approval has a resolved tool"),
+                access: pending.access,
+            });
+        }
+        let _ = pending.respond.send(message.decision);
+        Ok(())
     }
 
     fn bind_completion(
