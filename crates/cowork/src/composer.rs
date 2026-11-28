@@ -5,8 +5,8 @@ use std::{cell::Cell, rc::Rc};
 
 use draft::{DraftItemKind, ItemId};
 use gpui::{
-    App, Bounds, Context, Entity, ExternalPaths, Focusable, IntoElement, MouseButton, Window,
-    canvas, div, prelude::*, px, rems, rgb,
+    App, Bounds, Context, Entity, ExternalPaths, Focusable, IntoElement, MouseButton, SharedString,
+    Window, canvas, div, prelude::*, px, rems, rgb,
 };
 use gpui_base::{GlobalState, Textarea, input::TextareaState};
 use gpui_component::{
@@ -22,7 +22,7 @@ use gpui_kit_assets::IconName as AssetIconName;
 use uuid::Uuid;
 
 use crate::{
-    Cowork, QueueComposer, StopGeneration, SubmitComposer,
+    Cowork, QueueComposer, StopGeneration,
     composer_attachments::{AttachmentCard, PendingAttachment},
     model_picker::{LanguageModel, UNAVAILABLE_MODEL_TOOLTIP},
     participant::ParticipantId,
@@ -32,6 +32,9 @@ use crate::{
 };
 
 const BOTTOM_BAR_DIVIDER_THRESHOLD: gpui::Pixels = px(24.);
+
+/// Placeholder on the local user's empty trailing draft line.
+pub(crate) const DRAFT_PLACEHOLDER: &str = "Write a message";
 
 pub(crate) struct ComposerModel {
     pub(crate) draft_id: Uuid,
@@ -97,9 +100,6 @@ impl Cowork {
                 .into_any_element();
         }
         let ready = disabled_reason.is_none();
-        let enter_sends = self
-            .readable_draft_id(cx)
-            .is_none_or(|draft_id| self.enter_sends_draft(draft_id, cx));
         div()
             .id("send-message-tooltip")
             .tooltip(move |window, cx| {
@@ -120,13 +120,9 @@ impl Cowork {
                             } else {
                                 "Send message"
                             })
-                            // Enter in the draft sends, which no key binding
-                            // names, except while others are in the chat.
-                            .children(if enter_sends {
-                                gpui::Keystroke::parse("enter").ok().map(Kbd::new)
-                            } else {
-                                Kbd::binding_for_action(&SubmitComposer, None, window)
-                            }),
+                            // Enter sends. It is not a named binding; Cmd/Ctrl-Enter
+                            // stays bound as a second send key.
+                            .children(gpui::Keystroke::parse("enter").ok().map(Kbd::new)),
                     );
                     if generating {
                         content = content
@@ -586,6 +582,62 @@ impl Cowork {
             let last_block = draft.items().into_iter().rfind(|item| item.is_prompt())?;
             draft.editor(EditorSlot::Prompt(last_block.id))
         })?
+    }
+
+    /// The trailing editor the local user is composing in: the draft position
+    /// when that row is showing, otherwise the last prompt block. A read-only
+    /// peer gets no placeholder.
+    fn end_editor(
+        &self,
+        draft_id: Uuid,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<TextareaState>> {
+        if !self.draft_can_edit(draft_id, cx) {
+            return None;
+        }
+        self.read_draft(draft_id, cx, |draft| {
+            if self.draft_row_visible(draft, window, cx) {
+                draft.draft_position.clone()
+            } else {
+                let last = draft.items().into_iter().rfind(|item| item.is_prompt())?;
+                draft.editor(EditorSlot::Prompt(last.id))
+            }
+        })
+        .flatten()
+    }
+
+    /// The placeholder string stays on the trailing editor while its buffer
+    /// is non-empty, marked text included. The editor paints that string only
+    /// for an empty buffer, so the last character disappearing shows it on
+    /// that same frame. Its own right margin, about 10px, is left as it is.
+    pub(crate) fn sync_draft_placeholder(
+        &mut self,
+        draft_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end_id = self
+            .end_editor(draft_id, window, cx)
+            .map(|editor| editor.entity_id());
+        let editors = self
+            .read_draft(draft_id, cx, |draft| {
+                draft
+                    .all_editors()
+                    .map(|(_, editor)| editor.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for editor in editors {
+            let desired = if Some(editor.entity_id()) == end_id {
+                SharedString::from(DRAFT_PLACEHOLDER)
+            } else {
+                SharedString::default()
+            };
+            if editor.read(cx).presentation().placeholder().as_ref() != desired.as_ref() {
+                editor.update(cx, |state, cx| state.set_placeholder(desired, window, cx));
+            }
+        }
     }
 
     pub(crate) fn composer_model(

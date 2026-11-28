@@ -242,14 +242,19 @@ file read starts or ends, and is not coalesced.
 
 ### Submission
 
-Ctrl-Enter (Cmd-Enter on macOS) in any composer editor or at the draft
-position, or clicking Send, submits the whole draft for everyone, provided the
-submitter is `Admin`. `Write` permits editing, not consuming anyone's draft;
+Enter, Ctrl-Enter (Cmd-Enter on macOS), or clicking Send, in any composer
+editor or at the draft position, submits the whole draft for everyone, provided
+the submitter is `Admin`. `Write` permits editing, not consuming anyone's draft;
 the host checks the requester's current permission, not the local viewer's
-mode. While nobody else is in the chat, plain Enter sends too and Shift-Enter
-starts a new line. Once anyone else is there, Enter starts a new line, because
-a submission takes everyone's blocks and a habitual Enter must not send others'
-unfinished text. The send button's tooltip names whichever key sends.
+mode. Shift-Enter starts a new line. A submission still includes everyone's
+blocks. The send button's tooltip names Enter.
+
+The local user's own empty draft-position row, or the empty prompt block at the
+end when that row is hidden, shows the placeholder "Write a message" in the
+editor's muted foreground. It is the editor's own empty-buffer text, so the
+caret stays in front of it and it disappears on the first character, marked
+text included. A read-only peer does not see it, and it is not part of the
+shared document.
 
 Send requires that the draft has at least one non-empty item (or the idle
 thread has accepted pending messages to resume), that no participant has a
@@ -326,8 +331,8 @@ steering and queued alike.
   pending submissions are not saved across restarts.
 
 The composer shows Stop while generating with an empty draft and Steer once the
-draft has any non-empty item. Cmd/Ctrl+Enter (or Enter, while alone) and a click
-steer; Cmd/Ctrl+Shift+Enter and a Shift-click queue.
+draft has any non-empty item. Enter, Cmd/Ctrl+Enter, and a click steer;
+Cmd/Ctrl+Shift+Enter and a Shift-click queue.
 
 #### Published message and agent prompt
 
