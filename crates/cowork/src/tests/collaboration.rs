@@ -167,9 +167,9 @@ fn a_submitted_block_moves_its_typist_to_the_draft_position(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
-fn enter_starts_a_new_line_while_others_are_in_the_chat(cx: &mut gpui::TestAppContext) {
-    // Enter sends everyone's blocks when alone (see the onboarding test),
-    // but in a shared draft it would send others' unfinished text.
+fn enter_sends_while_others_are_in_the_chat(cx: &mut gpui::TestAppContext) {
+    // Enter sends everyone's blocks. Shift-Enter is the newline, and
+    // Ctrl/Cmd-Enter remains a second send key.
     let mut session = Collaboration::start(cx);
     let host_thread = session.host_thread.clone();
     let host = session.host.clone();
@@ -179,7 +179,7 @@ fn enter_starts_a_new_line_while_others_are_in_the_chat(cx: &mut gpui::TestAppCo
         host_thread.read_with(session.cx, |thread, _| thread.submission_count())
     };
     session.cx.simulate_input("one");
-    session.cx.simulate_keystrokes("enter");
+    session.cx.simulate_keystrokes("shift-enter");
     session.cx.simulate_input("two");
     session.settle();
     assert_eq!(submissions(&mut session), 0);
@@ -188,9 +188,15 @@ fn enter_starts_a_new_line_while_others_are_in_the_chat(cx: &mut gpui::TestAppCo
             .bodies(&host_thread)
             .iter()
             .any(|body| body.ends_with("one\ntwo")),
-        "Enter started a new line"
+        "Shift-Enter started a new line"
     );
 
+    session.cx.simulate_keystrokes("enter");
+    session.settle();
+    assert_eq!(submissions(&mut session), 1);
+
+    session.focus(&host);
+    session.cx.simulate_input("again");
     session
         .cx
         .simulate_keystrokes(if cfg!(target_os = "macos") {
@@ -199,7 +205,7 @@ fn enter_starts_a_new_line_while_others_are_in_the_chat(cx: &mut gpui::TestAppCo
             "ctrl-enter"
         });
     session.settle();
-    assert_eq!(submissions(&mut session), 1);
+    assert_eq!(submissions(&mut session), 2);
 }
 
 #[test]

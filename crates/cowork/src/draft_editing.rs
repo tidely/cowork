@@ -24,8 +24,8 @@ use crate::{
 
 impl Cowork {
     /// An auto-growing editor holding `text`, with the caret at its end.
-    /// Enter sends the draft (see [`Cowork::draft_editor_event`]) until
-    /// [`Cowork::prepare_draft`] turns that off while others are in the chat.
+    /// Enter sends the draft (see [`Cowork::draft_editor_event`]); Shift-Enter
+    /// starts a new line.
     pub(crate) fn new_draft_editor(
         text: &str,
         window: &mut Window,
@@ -216,6 +216,7 @@ impl Cowork {
         if lost_focus {
             self.focus_draft_editor(draft_id, EditorSlot::DraftPosition, None, window, cx);
         }
+        self.sync_draft_placeholder(draft_id, window, cx);
     }
 
     /// Replaces an editor's text, keeping its selection on the same text.
@@ -379,9 +380,9 @@ impl Cowork {
                 self.typing_in = Some((draft_id, editor_id, editor.focus_handle(cx)));
             }
             // Enter sends from any of the draft's editors, steering a run
-            // that is going, as the send button does, unless others are in
-            // the chat. Shift-Enter has already started a new line, and
-            // Ctrl/Cmd-Enter goes on to the `SubmitComposer` binding.
+            // that is going, as the send button does. Shift-Enter has already
+            // started a new line, and Ctrl/Cmd-Enter goes on to the
+            // `SubmitComposer` binding.
             InputEvent::PressEnter {
                 secondary: false,
                 shift: false,
@@ -731,22 +732,11 @@ impl Cowork {
         })
     }
 
-    /// Whether Enter sends the draft `draft_id`: only while nobody else is
-    /// in its chat. Everyone's blocks go with a submission, so in a shared
-    /// draft a habitual Enter for a new line would send others' unfinished
-    /// text; there Enter starts a new line and Ctrl/Cmd-Enter sends.
-    pub(crate) fn enter_sends_draft(&self, draft_id: Uuid, cx: &App) -> bool {
-        self.thread_store
-            .read(cx)
-            .loaded_recents(cx)
-            .map(|thread| thread.read(cx))
-            .find(|thread| thread.draft().id == draft_id)
-            .is_none_or(|thread| {
-                thread
-                    .participants()
-                    .iter()
-                    .all(|participant| *participant == thread.participant_id())
-            })
+    /// Enter sends the draft. Shift-Enter starts a new line, and Ctrl/Cmd-Enter
+    /// stays bound as a second send key. A submission still includes every
+    /// non-empty block, including other participants'.
+    pub(crate) fn enter_sends_draft(&self, _draft_id: Uuid, _cx: &App) -> bool {
+        true
     }
 
     pub(crate) fn writable_draft_id(&self, cx: &App) -> Option<Uuid> {
