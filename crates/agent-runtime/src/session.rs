@@ -22,7 +22,7 @@ use crate::{
     AdmissionError, AgentDefinition, AgentHost, ApprovalDecision, Compact, Compaction,
     CompactionError, Configuration, ConfigurationChange, Conversation, ConversationError,
     DefinitionRevision, DynamicToolChange, DynamicTools, DynamicToolsError, Entry, Grant,
-    InputError, Mailbox, Origin, PromptError, RenderInput, ReplaceDefinition,
+    InputError, Kind, Mailbox, Origin, PromptError, RenderInput, ReplaceDefinition,
     ReplaceDefinitionError, Reply, ResolveApproval, ResolveApprovalError, SessionHandle, Snapshot,
     StopError, SubmitInput,
     context::{
@@ -462,18 +462,17 @@ impl<H: AgentHost> AgentSession<H> {
                 let _ = envelope.reply.send(self.snapshot_now());
             }
             Mailbox::SubmitInput(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
-                    session.submit_input(message, emit)
+                self.gated(envelope, emit, |session, source, message, emit| {
+                    session.submit_input(source, message, emit)
                 });
             }
             Mailbox::EditInput(envelope) => {
-                self.gated(envelope, emit, |session, message, _emit| {
-                    session.inbox.edit(message.id, message.payload)?;
-                    Ok(())
+                self.gated(envelope, emit, |session, _source, message, _emit| {
+                    session.inbox.edit(message.id, message.payload)
                 });
             }
             Mailbox::RemoveInput(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
+                self.gated(envelope, emit, |session, _source, message, emit| {
                     let input = session.inbox.remove(message.id)?;
                     session.discard(vec![input.clone()], DiscardReason::Removed, emit);
                     session.release_waiting(emit);
@@ -481,7 +480,7 @@ impl<H: AgentHost> AgentSession<H> {
                 });
             }
             Mailbox::RedirectInput(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
+                self.gated(envelope, emit, |session, _source, message, emit| {
                     let admitted = session.inbox.redirect(message.id, message.delivery)?;
                     if let Some(completion) = session.pending_completions.remove(&message.id) {
                         session.bind_completion(message.id, admitted.location, completion);
@@ -495,67 +494,65 @@ impl<H: AgentHost> AgentSession<H> {
                 });
             }
             Mailbox::MoveInput(envelope) => {
-                self.gated(envelope, emit, |session, message, _emit| {
-                    session.inbox.move_before(message.id, message.before)?;
-                    Ok(())
+                self.gated(envelope, emit, |session, _source, message, _emit| {
+                    session.inbox.move_before(message.id, message.before)
                 });
             }
             Mailbox::SourceClosed(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
-                    let withdrawn = session.inbox.producer_closed(&message.source);
+                self.gated(envelope, emit, |session, source, _action, emit| {
+                    let withdrawn = session.inbox.producer_closed(&source);
                     session.discard(withdrawn.inputs.clone(), DiscardReason::SourceClosed, emit);
                     session.release_waiting(emit);
-                    Ok(withdrawn)
+                    withdrawn
                 });
             }
             Mailbox::Stop(envelope) => {
-                self.gated(envelope, emit, |session, message, _emit| {
-                    match session.inbox.stop(message.run) {
+                self.gated(
+                    envelope,
+                    emit,
+                    |session, _source, message, _emit| match session.inbox.stop(message.run) {
                         Ok(()) => Ok(()),
                         Err(StateError::StaleRun) => Err(StopError::StaleRun),
                         Err(error) => Err(StopError::State(error)),
-                    }
-                });
+                    },
+                );
             }
             Mailbox::Resume(envelope) => {
-                self.gated(envelope, emit, |session, _message, _emit| {
+                self.gated(envelope, emit, |session, _source, _action, _emit| {
                     session.inbox.resume();
-                    Ok(())
                 });
             }
             Mailbox::Compact(envelope) => self.compact_command(envelope),
             Mailbox::Shutdown(envelope) => {
-                self.gated(envelope, emit, |session, _message, emit| {
+                self.gated(envelope, emit, |session, _source, _action, emit| {
                     session.closing = true;
                     session.commands.close();
                     session.cancel_compaction(emit);
                     let withdrawn = session.inbox.shutdown();
                     session.discard(withdrawn.inputs, DiscardReason::Shutdown, emit);
-                    Ok(())
                 });
             }
             Mailbox::ReplaceDefinition(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
+                self.gated(envelope, emit, |session, _source, message, emit| {
                     session.replace_definition(message, emit)
                 });
             }
             Mailbox::Configure(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
+                self.gated(envelope, emit, |session, _source, message, emit| {
                     session.emit(
                         EventKind::ConfigurationChanged(message.change.clone()),
                         emit,
                     );
                     session.configuration.apply(message.change);
-                    Ok(())
                 });
             }
             Mailbox::DynamicTools(envelope) => {
-                self.gated(envelope, emit, |session, message, emit| {
+                self.gated(envelope, emit, |session, _source, message, emit| {
                     session.change_dynamic_tools(message, emit)
                 });
             }
             Mailbox::ResolveApproval(envelope) => {
-                self.gated(envelope, emit, |session, message, _emit| {
+                self.gated(envelope, emit, |session, _source, message, _emit| {
                     session.resolve_approval(message)
                 });
             }
@@ -580,40 +577,48 @@ impl<H: AgentHost> AgentSession<H> {
     }
 
     /// Runs `body` only after the session is still open and the host admits
-    /// the source. Either failure is the action's reply.
-    fn gated<T, R, E, F>(
+    /// the source. Admission failure is the outer reply; `body` returns the
+    /// action's own reply. The source is passed in because the command no
+    /// longer stores it: [`SubmitInput`] records it, and `SourceClosed`
+    /// withdraws it.
+    fn gated<A, F>(
         &mut self,
-        envelope: Envelope<T>,
+        envelope: Envelope<Sourced<H, A>>,
         emit: &mut F,
-        body: impl FnOnce(&mut Self, T, &mut F) -> Result<R, E>,
+        body: impl FnOnce(&mut Self, H::Source, A, &mut F) -> A::Reply,
     ) where
-        T: Action<Reply = Result<R, E>> + Sourced<H>,
-        E: From<AdmissionError>,
+        A: Action + Kind,
         F: FnMut(AgentEvent<H>),
     {
-        let Envelope { message, reply } = envelope;
+        let Envelope {
+            message: Sourced { source, action },
+            reply,
+        } = envelope;
         let result = if self.closing {
-            Err(AdmissionError::Closed.into())
-        } else if let Err(reason) = self.host.admit(message.source(), T::KIND) {
-            Err(AdmissionError::Rejected(reason).into())
+            Err(AdmissionError::Closed)
+        } else if let Err(reason) = self.host.admit(&source, A::KIND) {
+            Err(AdmissionError::Rejected(reason))
         } else {
-            body(self, message, emit)
+            Ok(body(self, source, action, emit))
         };
         let _ = reply.send(result);
     }
 
-    fn compact_command(&mut self, envelope: Envelope<Compact<H>>) {
-        let Envelope { message, reply } = envelope;
+    fn compact_command(&mut self, envelope: Envelope<Sourced<H, Compact>>) {
+        let Envelope {
+            message: Sourced { source, action },
+            reply,
+        } = envelope;
         if self.closing {
-            let _ = reply.send(Err(AdmissionError::Closed.into()));
+            let _ = reply.send(Err(AdmissionError::Closed));
             return;
         }
-        if let Err(reason) = self.host.admit(message.source(), Compact::<H>::KIND) {
-            let _ = reply.send(Err(AdmissionError::Rejected(reason).into()));
+        if let Err(reason) = self.host.admit(&source, Compact::KIND) {
+            let _ = reply.send(Err(AdmissionError::Rejected(reason)));
             return;
         }
-        if message.run.is_some() && message.run != self.active.as_ref().map(|active| active.id) {
-            let _ = reply.send(Err(CompactionError::Cancelled.into()));
+        if action.run.is_some() && action.run != self.active.as_ref().map(|active| active.id) {
+            let _ = reply.send(Ok(Err(CompactionError::Cancelled)));
             return;
         }
         self.compaction_requests.push(reply);
@@ -621,11 +626,11 @@ impl<H: AgentHost> AgentSession<H> {
 
     fn submit_input(
         &mut self,
+        source: H::Source,
         message: SubmitInput<H>,
         emit: &mut impl FnMut(AgentEvent<H>),
     ) -> Result<agent_input::Admitted<H::Source, H::Input>, InputError> {
         let SubmitInput {
-            source,
             id,
             payload,
             delivery,
@@ -673,7 +678,7 @@ impl<H: AgentHost> AgentSession<H> {
 
     fn replace_definition(
         &mut self,
-        message: ReplaceDefinition<H>,
+        message: ReplaceDefinition,
         emit: &mut impl FnMut(AgentEvent<H>),
     ) -> Result<DefinitionRevision, ReplaceDefinitionError> {
         message
@@ -728,10 +733,7 @@ impl<H: AgentHost> AgentSession<H> {
         Ok(())
     }
 
-    fn resolve_approval(
-        &mut self,
-        message: ResolveApproval<H>,
-    ) -> Result<(), ResolveApprovalError> {
+    fn resolve_approval(&mut self, message: ResolveApproval) -> Result<(), ResolveApprovalError> {
         let active = self
             .active
             .as_mut()

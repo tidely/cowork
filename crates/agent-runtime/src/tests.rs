@@ -298,12 +298,27 @@ impl Harness {
         }
     }
 
-    async fn request<T>(&self, message: T) -> T::Reply
+    async fn request<A>(&self, action: A) -> A::Reply
     where
-        T: actor_handle::Action,
-        Mailbox<Host>: From<actor_handle::Envelope<T>>,
+        A: actor_handle::Action + Kind,
+        Mailbox<Host>: From<actor_handle::Envelope<Sourced<Host, A>>>,
     {
-        self.handle.request(message).await.expect("session is open")
+        self.from("human", action).await
+    }
+
+    async fn from<A>(&self, source: &str, action: A) -> A::Reply
+    where
+        A: actor_handle::Action + Kind,
+        Mailbox<Host>: From<actor_handle::Envelope<Sourced<Host, A>>>,
+    {
+        self.handle
+            .request(Sourced {
+                source: source.into(),
+                action,
+            })
+            .await
+            .expect("session is open")
+            .expect("admitted")
     }
 
     async fn submit(&self, text: &str, delivery: Delivery) {
@@ -341,12 +356,18 @@ fn policy() -> Policy {
 }
 
 fn input(text: &str, delivery: Delivery) -> SubmitInput<Host> {
-    submitted("human", text, delivery, policy())
+    submitted(text, delivery, policy())
 }
 
-fn submitted(source: &str, text: &str, delivery: Delivery, policy: Policy) -> SubmitInput<Host> {
-    SubmitInput {
+fn as_source<A>(source: &str, action: A) -> Sourced<Host, A> {
+    Sourced {
         source: source.into(),
+        action,
+    }
+}
+
+fn submitted(text: &str, delivery: Delivery, policy: Policy) -> SubmitInput<Host> {
+    SubmitInput {
         id: InputId::new(),
         payload: text.into(),
         delivery,
@@ -355,25 +376,16 @@ fn submitted(source: &str, text: &str, delivery: Delivery, policy: Policy) -> Su
     }
 }
 
-fn stop_run(run: RunId) -> Stop<Host> {
-    Stop {
-        source: "human".into(),
-        run,
-    }
+fn stop_run(run: RunId) -> Stop {
+    Stop { run }
 }
 
-fn shutdown_command() -> Shutdown<Host> {
-    Shutdown {
-        source: "human".into(),
-    }
+fn shutdown_command() -> Shutdown {
+    Shutdown
 }
 
-fn approval(call: ToolCallId, decision: ApprovalDecision) -> ResolveApproval<Host> {
-    ResolveApproval {
-        source: "human".into(),
-        call,
-        decision,
-    }
+fn approval(call: ToolCallId, decision: ApprovalDecision) -> ResolveApproval {
+    ResolveApproval { call, decision }
 }
 
 fn reply(content: Vec<Content>, reason: FinishReason) -> Message {
@@ -490,23 +502,14 @@ async fn tools_steering_and_replay_share_one_ordered_conversation() {
     assert_eq!(invocation.call.id, call.id);
     // The tool receives exactly the access it computed and authorization allowed.
     assert_eq!(invocation.call.access, Access("project".into()));
-    let mut obsolete = submitted("timer", "obsolete", Delivery::Steer, policy());
+    let mut obsolete = submitted("obsolete", Delivery::Steer, policy());
     obsolete.policy.lifetime = Lifetime::ProducerBound;
-    harness.handle.request(obsolete).await.unwrap().unwrap();
-    let withdrawn = harness
-        .handle
-        .request(SourceClosed {
-            source: "timer".into(),
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    harness.from("timer", obsolete).await.unwrap();
+    let withdrawn = harness.from("timer", SourceClosed::new()).await;
     assert_eq!(withdrawn.inputs.len(), 1);
     harness
-        .handle
-        .request(submitted("parent", "steer", Delivery::Interject, policy()))
+        .from("parent", submitted("steer", Delivery::Interject, policy()))
         .await
-        .unwrap()
         .unwrap();
     let control = invocation.call.control.clone();
     tokio::time::timeout(WAIT, control.yield_wait.cancelled())
@@ -589,17 +592,15 @@ async fn host_admission_refuses_requests_before_the_session_acts_on_them() {
     let harness = Harness::start(session, handle);
     let refused = harness
         .handle
-        .request(submitted(
+        .request(as_source(
             "intruder",
-            "take over",
-            Delivery::Interrupt,
-            policy(),
+            submitted("take over", Delivery::Interrupt, policy()),
         ))
         .await
         .expect("session is open");
     assert_eq!(
         refused.unwrap_err(),
-        InputError::Admission(AdmissionError::Rejected("not a participant".into()))
+        AdmissionError::Rejected("not a participant".into())
     );
     assert_eq!(harness.handle.snapshot().await.unwrap().pending_inputs, 0);
     harness.finish().await;
@@ -952,8 +953,9 @@ async fn queue_drains_after_handles_close_and_step_limit_pauses_remaining_work()
     let task = tokio::spawn(session.run(|_| {}));
     for text in ["one", "two"] {
         handle
-            .request(input(text, Delivery::Queue))
+            .request(as_source("human", input(text, Delivery::Queue)))
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
     }
@@ -975,11 +977,9 @@ async fn queue_drains_after_handles_close_and_step_limit_pauses_remaining_work()
     let mut harness = Harness::start(session, handle);
     harness
         .request(Configure {
-            source: "human".into(),
             change: ConfigurationChange::MaxSteps(NonZeroUsize::new(1).unwrap()),
         })
-        .await
-        .unwrap();
+        .await;
     harness.submit("one", Delivery::Queue).await;
     let request = recv(&mut requests).await;
     harness.submit("two", Delivery::Queue).await;
@@ -1019,16 +1019,22 @@ async fn final_message_callback_can_admit_steering_before_terminal_commit() {
         {
             injected = true;
             commands
-                .post(submitted("parent", "one more", Delivery::Steer, policy()))
+                .post(as_source(
+                    "parent",
+                    submitted("one more", Delivery::Steer, policy()),
+                ))
                 .unwrap();
         }
         if matches!(event.kind, EventKind::RunFinished { .. }) {
-            commands.post(shutdown_command()).unwrap();
+            commands
+                .post(as_source("human", shutdown_command()))
+                .unwrap();
         }
     }));
     handle
-        .request(input("begin", Delivery::Queue))
+        .request(as_source("human", input("begin", Delivery::Queue)))
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     respond(recv(&mut requests).await, text("first answer"));
@@ -1049,15 +1055,13 @@ async fn post_after_shutdown_finds_the_actor_closed() {
     } = fixture(Mode::Allow);
     let harness = Harness::start(session, handle);
     let handle = harness.handle.clone();
-    harness.request(shutdown_command()).await.unwrap();
+    harness.request(shutdown_command()).await;
     tokio::time::timeout(WAIT, harness.task)
         .await
         .expect("driver settles")
         .unwrap();
     assert!(matches!(
-        handle.post(Resume {
-            source: "human".into(),
-        }),
+        handle.post(as_source("human", Resume)),
         Err(DeliveryError::ActorClosed)
     ));
 }

@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use agent::tool::{Tool, ToolCall, ToolError};
-use agent::{Agent, AgentDefinition, DynamicToolChange, DynamicTools, EventKind, ToolPermissions};
+use agent::{
+    Agent, AgentDefinition, DynamicToolChange, DynamicTools, EventKind, Sourced, ToolPermissions,
+};
 use agent::{
     Ollama,
     model::{LanguageModel, Thinking},
@@ -96,11 +98,14 @@ async fn base_and_dynamic_tools_run_against_ollama() {
 
     agent
         .handle()
-        .request(DynamicTools {
+        .request(Sourced {
             source: "user".into(),
-            change: DynamicToolChange::add(Multiply),
+            action: DynamicTools {
+                change: DynamicToolChange::add(Multiply),
+            },
         })
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     let reply = agent

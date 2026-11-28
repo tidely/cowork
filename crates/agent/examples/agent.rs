@@ -12,7 +12,7 @@ use agent::tool::{Tool, ToolCall, ToolCapabilities, ToolDescriptor, ToolError};
 use agent::{
     Agent, AgentBuilder, AgentDefinition, AgentHost, ApprovalDecision, CallAuthorization,
     ConfigurationChange, Configure, Decision, DynamicToolChange, DynamicTools, Entry, EventKind,
-    Origin, ResolveApproval,
+    Origin, ResolveApproval, Sourced,
 };
 use agent::{
     Ollama,
@@ -228,10 +228,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "  [approval] {tool} needs {access:?} access; allowing it for this run"
                     );
-                    let _ = handle.post(ResolveApproval {
+                    let _ = handle.post(Sourced {
                         source: "user".into(),
-                        call: call.id,
-                        decision: ApprovalDecision::AllowForRun,
+                        action: ResolveApproval {
+                            call: call.id,
+                            decision: ApprovalDecision::AllowForRun,
+                        },
                     });
                 }
                 EventKind::MessageCommitted {
@@ -262,9 +264,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the new policy in a context note before its next request.
     agent
         .handle()
-        .request(Configure {
+        .request(Sourced {
             source: "user".into(),
-            change: ConfigurationChange::Permissions(NotePolicy { auto_write: true }),
+            action: Configure {
+                change: ConfigurationChange::Permissions(NotePolicy { auto_write: true }),
+            },
         })
         .await??;
     ask(
@@ -276,11 +280,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A dynamic tool never changes the request's tools.
     agent
         .handle()
-        .request(DynamicTools {
+        .request(Sourced {
             source: "user".into(),
-            change: DynamicToolChange::add(WordCount),
+            action: DynamicTools {
+                change: DynamicToolChange::add(WordCount),
+            },
         })
-        .await??;
+        .await???;
     ask(
         &agent,
         "Call search_tools with the query \"count words\". Then use call_tool to run the tool \

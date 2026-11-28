@@ -22,7 +22,7 @@ use agent::{
     AgentDefinition, AgentEvent, AgentSession, ApprovalDecision, Compact, Configuration,
     ContextSection, Delivery, DiscardReason, EventKind, Fallback, InputId, Lifetime, Policy,
     QueueAccess, RemoveInput, ReplaceDefinition, ResolveApproval, Resume, RunId, SessionHandle,
-    SessionView, Shutdown, Stop, SubmitInput,
+    SessionView, Shutdown, Sourced, Stop, SubmitInput,
     model::{ContentDelta, LanguageModel, LanguageModelProvider, ToolCallId},
     tool::ToolRegistry,
 };
@@ -161,15 +161,17 @@ const STEERING_POLICY: Policy = Policy {
     lifetime: Lifetime::Retain,
 };
 
+fn sourced<A>(source: RunSource, action: A) -> Sourced<CoworkHost, A> {
+    Sourced { source, action }
+}
+
 fn submit_input(
-    source: RunSource,
     id: InputId,
     payload: CoworkInput,
     delivery: Delivery,
     policy: Policy,
 ) -> SubmitInput<CoworkHost> {
     SubmitInput {
-        source,
         id,
         payload,
         delivery,
@@ -191,9 +193,7 @@ pub(crate) struct ThreadAgent {
 
 impl Drop for ThreadAgent {
     fn drop(&mut self) {
-        _ = self.handle.post(Shutdown {
-            source: RunSource::Host,
-        });
+        _ = self.handle.post(sourced(RunSource::Host, Shutdown));
     }
 }
 
@@ -237,10 +237,7 @@ fn start_session(
     // that run ended is refused instead of compacting outside any run.
     let request_compaction = move |host: &CoworkHost, run: RunId| {
         if !host.compaction.requested.swap(true, Ordering::AcqRel) {
-            _ = requests.post(Compact {
-                source: RunSource::Host,
-                run: Some(run),
-            });
+            _ = requests.post(sourced(RunSource::Host, Compact { run: Some(run) }));
         }
     };
     tokio.spawn(session.run(move |event| {
@@ -352,11 +349,13 @@ impl ActiveGeneration {
             } else {
                 ApprovalDecision::Deny(tool_approval::DENIED.into())
             };
-            _ = handle.post(ResolveApproval {
-                source: source.clone(),
-                call: call.clone(),
-                decision,
-            });
+            _ = handle.post(sourced(
+                source.clone(),
+                ResolveApproval {
+                    call: call.clone(),
+                    decision,
+                },
+            ));
         }
         true
     }
@@ -364,10 +363,7 @@ impl ActiveGeneration {
     fn stop(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let (Some((handle, _, source)), Some(run)) = (&self.session, self.run) {
-            _ = handle.post(Stop {
-                source: source.clone(),
-                run,
-            });
+            _ = handle.post(sourced(source.clone(), Stop { run }));
         }
     }
 
@@ -453,12 +449,14 @@ impl Cowork {
                 &state.draft().files,
                 &state.prompt_names,
             );
-            let request = submit_input(
+            let request = sourced(
                 RunSource::Participant(pending.submitted_by.into_bytes()),
-                id,
-                CoworkInput { content, comments },
-                Delivery::Steer,
-                STEERING_POLICY,
+                submit_input(
+                    id,
+                    CoworkInput { content, comments },
+                    Delivery::Steer,
+                    STEERING_POLICY,
+                ),
             );
             // Without a session (only in tests), its events are scripted.
             if let Some((handle, _, _)) = &generation.session
@@ -494,10 +492,10 @@ impl Cowork {
             return true;
         };
         handle
-            .post(RemoveInput {
-                source: RunSource::Participant(actor.into_bytes()),
-                id,
-            })
+            .post(sourced(
+                RunSource::Participant(actor.into_bytes()),
+                RemoveInput::new(id),
+            ))
             .is_ok()
     }
 
@@ -556,15 +554,10 @@ impl Cowork {
             );
             host.comments().set(turn_comments);
             // Cowork pauses its own queue; a stop pauses the session's.
-            handle.post(Resume {
-                source: source.clone(),
-            })?;
-            handle.post(submit_input(
+            handle.post(sourced(source.clone(), Resume))?;
+            handle.post(sourced(
                 source.clone(),
-                InputId::new(),
-                prompt.into(),
-                Delivery::Queue,
-                INPUT_POLICY,
+                submit_input(InputId::new(), prompt.into(), Delivery::Queue, INPUT_POLICY),
             ))?;
             Ok((handle, host))
         });
@@ -602,11 +595,13 @@ impl Cowork {
         if let Some(agent) = self.agents.get_mut(&thread_id) {
             let reconnect = !Arc::ptr_eq(&agent.connection, &connection);
             if agent.model != key || reconnect {
-                agent.handle.post(ReplaceDefinition {
-                    source: RunSource::Host,
-                    definition: definition(&model, &info),
-                    provider: reconnect.then(|| connection.clone()),
-                })?;
+                agent.handle.post(sourced(
+                    RunSource::Host,
+                    ReplaceDefinition {
+                        definition: definition(&model, &info),
+                        provider: reconnect.then(|| connection.clone()),
+                    },
+                ))?;
                 agent.model = key;
                 agent.connection = connection;
             }
@@ -1201,23 +1196,27 @@ mod tests {
         .unwrap();
         let source = RunSource::Participant([1; 16]);
         handle
-            .post(submit_input(
+            .post(sourced(
                 source.clone(),
-                InputId::new(),
-                vec![Content::text("Take a note. ".repeat(20))].into(),
-                Delivery::Queue,
-                INPUT_POLICY,
+                submit_input(
+                    InputId::new(),
+                    vec![Content::text("Take a note. ".repeat(20))].into(),
+                    Delivery::Queue,
+                    INPUT_POLICY,
+                ),
             ))
             .unwrap();
         // A steer sent with the prompt, as one left from a stopped run is,
         // joins before the first request.
         handle
-            .post(submit_input(
+            .post(sourced(
                 source.clone(),
-                InputId::new(),
-                vec![Content::text("Left from before")].into(),
-                Delivery::Steer,
-                STEERING_POLICY,
+                submit_input(
+                    InputId::new(),
+                    vec![Content::text("Left from before")].into(),
+                    Delivery::Steer,
+                    STEERING_POLICY,
+                ),
             ))
             .unwrap();
 
@@ -1240,29 +1239,30 @@ mod tests {
                     // withdraws it before that safe point.
                     let withdrawn = InputId::new();
                     let steer = |id, text, comments: &Vec<_>| {
-                        submit_input(
+                        sourced(
                             source.clone(),
-                            id,
-                            CoworkInput {
-                                content: vec![Content::text(text)],
-                                comments: comments.clone(),
-                            },
-                            Delivery::Steer,
-                            STEERING_POLICY,
+                            submit_input(
+                                id,
+                                CoworkInput {
+                                    content: vec![Content::text(text)],
+                                    comments: comments.clone(),
+                                },
+                                Delivery::Steer,
+                                STEERING_POLICY,
+                            ),
                         )
                     };
                     handle
                         .request(steer(withdrawn, "Never deliver this", &withdrawn_comments))
                         .await
                         .unwrap()
+                        .unwrap()
                         .unwrap();
                     assert!(
                         handle
-                            .request(RemoveInput {
-                                source: source.clone(),
-                                id: withdrawn,
-                            })
+                            .request(sourced(source.clone(), RemoveInput::new(withdrawn)))
                             .await
+                            .unwrap()
                             .unwrap()
                             .is_ok()
                     );
@@ -1274,13 +1274,16 @@ mod tests {
                         ))
                         .await
                         .unwrap()
+                        .unwrap()
                         .unwrap();
                     handle
-                        .post(ResolveApproval {
-                            source: source.clone(),
-                            call: call.id,
-                            decision: ApprovalDecision::Deny(tool_approval::DENIED.into()),
-                        })
+                        .post(sourced(
+                            source.clone(),
+                            ResolveApproval {
+                                call: call.id,
+                                decision: ApprovalDecision::Deny(tool_approval::DENIED.into()),
+                            },
+                        ))
                         .unwrap();
                 }
                 EventKind::InputsDiscarded { reason, .. } => discarded.push(reason),
@@ -1342,9 +1345,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(first.instructions.as_deref(), Some(system_prompt()));
-        _ = handle.post(Shutdown {
-            source: RunSource::Host,
-        });
+        _ = handle.post(sourced(RunSource::Host, Shutdown));
     }
 
     /// The app's session against a local Ollama: a prompt, a tool call, and
@@ -1384,15 +1385,17 @@ mod tests {
         )
         .unwrap();
         handle
-            .post(submit_input(
+            .post(sourced(
                 RunSource::Participant([1; 16]),
-                InputId::new(),
-                vec![Content::text(
-                    "Use the calculate tool to multiply 17 by 23, then tell me the result.",
-                )]
-                .into(),
-                Delivery::Queue,
-                INPUT_POLICY,
+                submit_input(
+                    InputId::new(),
+                    vec![Content::text(
+                        "Use the calculate tool to multiply 17 by 23, then tell me the result.",
+                    )]
+                    .into(),
+                    Delivery::Queue,
+                    INPUT_POLICY,
+                ),
             ))
             .unwrap();
         let mut tools = Vec::new();
@@ -1421,8 +1424,6 @@ mod tests {
         assert_eq!(outcome, RunOutcome::Completed, "{error:?}");
         assert_eq!(tools, [Calculate::NAME]);
         assert!(reply.contains("391"), "{reply}");
-        _ = handle.post(Shutdown {
-            source: RunSource::Host,
-        });
+        _ = handle.post(sourced(RunSource::Host, Shutdown));
     }
 }

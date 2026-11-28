@@ -44,8 +44,10 @@ and `.ask_otherwise()` open it up. `Agent::builder` uses it.
 ## Requests
 
 Everything that changes a session is a command struct sent through a
-`SessionHandle`. The command carries its source and implements `Action`; the
-reply type is that command's own result. `handle.request(command)` waits for
+`SessionHandle`, wrapped in `Sourced { source, action }`. The source is
+admitted before the action runs. The action's reply is its own result, and a
+refused admission is `AdmissionError` around that result. `handle.request`
+waits for
 the reply (`Compact` once the summary is applied); `handle.run(...)` queues an
 input and waits for the reply of the run that consumes it; `handle.post(command)`
 sends without waiting, for `Drop` and other synchronous callbacks. The reply

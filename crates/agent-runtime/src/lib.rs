@@ -26,12 +26,11 @@ pub use host::{
     ToolPermissions,
 };
 pub use request::{
-    AdmissionError, ApprovalDecision, Compact, CompactError, Configure, ConfigureError,
-    DynamicTools, DynamicToolsError, EditInput, EditInputError, InputError, Mailbox, MoveInput,
-    MoveInputError, PromptError, ReadSnapshot, RedirectInput, RedirectInputError, RemoveInput,
-    RemoveInputError, ReplaceDefinition, ReplaceDefinitionError, Reply, ResolveApproval,
-    ResolveApprovalError, Resume, ResumeError, SessionHandle, Shutdown, ShutdownError, Snapshot,
-    SourceClosed, SourceClosedError, Stop, StopError, SubmitInput,
+    AdmissionError, ApprovalDecision, Compact, Configure, DynamicTools, DynamicToolsError,
+    EditInput, InputError, Kind, Mailbox, MoveInput, PromptError, ReadSnapshot, RedirectInput,
+    RemoveInput, ReplaceDefinition, ReplaceDefinitionError, Reply, ResolveApproval,
+    ResolveApprovalError, Resume, SessionHandle, Shutdown, Snapshot, SourceClosed, Sourced, Stop,
+    StopError, SubmitInput,
 };
 pub use session::{
     AgentEvent, AgentSession, DiscardReason, EventKind, Phase, RunError, SessionError,

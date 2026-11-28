@@ -100,11 +100,12 @@ async fn stopped_prompts_pause_the_queue_until_resumed() {
         let run = agent.handle().snapshot().await.unwrap().run.unwrap();
         agent
             .handle()
-            .request(Stop {
+            .request(Sourced {
                 source: "user".into(),
-                run,
+                action: Stop { run },
             })
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -119,8 +120,9 @@ async fn stopped_prompts_pause_the_queue_until_resumed() {
     ));
     agent
         .handle()
-        .request(Resume {
+        .request(Sourced {
             source: "user".into(),
+            action: Resume,
         })
         .await
         .unwrap()
@@ -149,9 +151,7 @@ async fn compaction_distinguishes_unchanged_from_operational_failure() {
         .unwrap();
     assert!(matches!(
         result,
-        Err(AgentError::Compact(CompactError::Failed(
-            CompactionError::Model(_)
-        )))
+        Err(AgentError::Compact(CompactionError::Model(_)))
     ));
     agent.close().await.unwrap();
 }

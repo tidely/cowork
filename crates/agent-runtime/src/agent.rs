@@ -9,10 +9,10 @@ use language_model::{LanguageModelProvider, ToolCallId};
 use tool_runtime::{Tool, ToolError};
 
 use crate::{
-    AgentDefinition, AgentEvent, AgentHost, AgentSession, BasicHost, Compact, CompactError,
+    AdmissionError, AgentDefinition, AgentEvent, AgentHost, AgentSession, BasicHost, Compact,
     Compaction, CompactionError, CompactionPolicy, Configuration, ContextSection, Conversation,
     DeliveryError, PromptError, Reply, Sampling, SessionError, SessionHandle, SessionResult,
-    Shutdown,
+    Shutdown, Sourced,
     persistence::{JsonlLog, LogError, StoredSource, record::StoredEvent},
     tools::HostRegistry,
 };
@@ -26,7 +26,9 @@ pub enum AgentError {
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
     #[error(transparent)]
-    Compact(#[from] CompactError),
+    Admission(#[from] AdmissionError),
+    #[error(transparent)]
+    Compact(#[from] CompactionError),
     #[error(transparent)]
     Tool(#[from] ToolError),
     #[error(transparent)]
@@ -335,16 +337,17 @@ impl<H: AgentHost> Agent<H> {
     pub async fn compact(&self) -> Result<CompactionOutcome, AgentError> {
         match self
             .handle
-            .request(Compact {
+            .request(Sourced {
                 source: self.source.clone(),
-                run: None,
+                action: Compact { run: None },
             })
             .await?
         {
-            Ok(compaction) => Ok(CompactionOutcome::Applied(Box::new(compaction))),
-            Err(CompactError::Failed(
-                error @ (CompactionError::NothingToCompact | CompactionError::NotSmaller),
-            )) => Ok(CompactionOutcome::Unchanged(error)),
+            Ok(Ok(compaction)) => Ok(CompactionOutcome::Applied(Box::new(compaction))),
+            Ok(Err(error @ (CompactionError::NothingToCompact | CompactionError::NotSmaller))) => {
+                Ok(CompactionOutcome::Unchanged(error))
+            }
+            Ok(Err(error)) => Err(error.into()),
             Err(error) => Err(error.into()),
         }
     }
@@ -352,8 +355,9 @@ impl<H: AgentHost> Agent<H> {
     /// Stops accepting work, settles the active run, and flushes and joins
     /// logging even if the driver failed. Background write errors surface here.
     pub async fn close(mut self) -> Result<SessionResult<H>, AgentError> {
-        let _ = self.handle.post(Shutdown {
+        let _ = self.handle.post(Sourced {
             source: self.source.clone(),
+            action: Shutdown,
         });
         let result = self
             .driver
@@ -378,8 +382,9 @@ impl<H: AgentHost> Agent<H> {
 impl<H: AgentHost> Drop for Agent<H> {
     fn drop(&mut self) {
         if self.driver.is_some() {
-            let _ = self.handle.post(Shutdown {
+            let _ = self.handle.post(Sourced {
                 source: self.source.clone(),
+                action: Shutdown,
             });
         }
     }

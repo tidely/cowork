@@ -47,8 +47,9 @@ async fn transcript_and_tool_elements_survive_compaction_and_model_context_file_
     let driver = session.run(|event| log.record(&event).unwrap());
     let controller = async move {
         handle
-            .request(input("new task", Delivery::Queue))
+            .request(as_source("human", input("new task", Delivery::Queue)))
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         let request = recv(&mut requests).await;
@@ -75,18 +76,19 @@ async fn transcript_and_tool_elements_survive_compaction_and_model_context_file_
                 .is_ok()
         );
         respond(recv(&mut requests).await, text("done"));
-        let compact = handle.request(Compact {
-            source: "human".into(),
-            run: None,
-        });
+        let compact = handle.request(as_source("human", Compact { run: None }));
         let answer = async {
             respond(recv(&mut requests).await, text("summary"));
         };
         let (compacted, ()) = futures::join!(compact, answer);
-        assert!(matches!(compacted, Ok(Ok(_))));
+        assert!(matches!(compacted, Ok(Ok(Ok(_)))));
         handle
-            .request(input("continue after compaction", Delivery::Queue))
+            .request(as_source(
+                "human",
+                input("continue after compaction", Delivery::Queue),
+            ))
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         let next = recv(&mut requests).await;
@@ -152,8 +154,9 @@ async fn transcript_and_tool_elements_survive_compaction_and_model_context_file_
     let driver = session.run(|event| log.record(&event).unwrap());
     let controller = async move {
         handle
-            .request(input("resumed", Delivery::Queue))
+            .request(as_source("human", input("resumed", Delivery::Queue)))
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         let request = recv(&mut requests).await;

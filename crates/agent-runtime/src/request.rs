@@ -1,6 +1,9 @@
 //! Commands that change a session, each with its own reply.
+//!
+//! The host source and the admission check live on [`Sourced`]. The command
+//! struct is only the action.
 
-use std::sync::Arc;
+use std::{marker::PhantomData, sync::Arc};
 
 use actor_handle::{Action, ActorHandle, DeliveryError, Envelope};
 use agent_input::{Admitted, Delivery, Input, InputId, Policy, RunId, StateError, Withdrawn};
@@ -23,10 +26,24 @@ pub enum AdmissionError {
     Rejected(String),
 }
 
+/// The action [`AgentHost::admit`] sees. One associated constant, so a command
+/// does not carry a source field of its own.
+pub trait Kind {
+    const KIND: ActionKind;
+}
+
+/// A command plus the source that must be admitted before it runs.
+pub struct Sourced<H: AgentHost, A> {
+    pub source: H::Source,
+    pub action: A,
+}
+
+impl<H: AgentHost, A: Action + Kind> Action for Sourced<H, A> {
+    type Reply = Result<A::Reply, AdmissionError>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InputError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
     #[error("request rejected: session is paused; resume before requesting another run")]
     Paused,
     #[error("request rejected: input renders no content")]
@@ -38,47 +55,7 @@ pub enum InputError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum EditInputError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-    #[error(transparent)]
-    State(#[from] StateError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum RemoveInputError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-    #[error(transparent)]
-    State(#[from] StateError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum RedirectInputError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-    #[error(transparent)]
-    State(#[from] StateError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum MoveInputError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-    #[error(transparent)]
-    State(#[from] StateError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum SourceClosedError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StopError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
     /// `run` is not the active run, so the stop cannot cancel its successor.
     #[error("run is no longer active")]
     StaleRun,
@@ -87,43 +64,13 @@ pub enum StopError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ResumeError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-}
-
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum CompactError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-    #[error(transparent)]
-    Failed(#[from] CompactionError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ShutdownError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReplaceDefinitionError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
     #[error("request rejected: {0}")]
     Invalid(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ConfigureError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DynamicToolsError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
     #[error("request rejected: the session has no dynamic tools")]
     Unavailable,
     #[error("request rejected: {name} is already offered directly")]
@@ -136,8 +83,6 @@ pub enum DynamicToolsError {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ResolveApprovalError {
-    #[error(transparent)]
-    Admission(#[from] AdmissionError),
     #[error("no call {} is waiting for approval", .0.0)]
     NoApproval(ToolCallId),
 }
@@ -164,6 +109,8 @@ impl Reply {
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum PromptError {
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
     #[error(transparent)]
     Input(#[from] InputError),
     #[error("input was withdrawn before delivery")]
@@ -194,18 +141,12 @@ pub enum ApprovalDecision {
 }
 
 pub(crate) type CompletionResponder = oneshot::Sender<Result<Reply, PromptError>>;
-pub(crate) type CompactResponder = oneshot::Sender<Result<Compaction, CompactError>>;
-
-pub(crate) trait Sourced<H: AgentHost> {
-    const KIND: ActionKind;
-
-    fn source(&self) -> &H::Source;
-}
+pub(crate) type CompactResponder =
+    oneshot::Sender<Result<Result<Compaction, CompactionError>, AdmissionError>>;
 
 /// Admit model-visible input. `completion` is set by [`SessionHandle::run`]
 /// and answered when the run that consumes the input finishes.
 pub struct SubmitInput<H: AgentHost> {
-    pub source: H::Source,
     pub id: InputId,
     pub payload: H::Input,
     pub delivery: Delivery,
@@ -217,138 +158,136 @@ impl<H: AgentHost> Action for SubmitInput<H> {
     type Reply = Result<Admitted<H::Source, H::Input>, InputError>;
 }
 
-impl<H: AgentHost> Sourced<H> for SubmitInput<H> {
+impl<H: AgentHost> Kind for SubmitInput<H> {
     const KIND: ActionKind = ActionKind::SubmitInput;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 pub struct EditInput<H: AgentHost> {
-    pub source: H::Source,
     pub id: InputId,
     pub payload: H::Input,
 }
 
 impl<H: AgentHost> Action for EditInput<H> {
-    type Reply = Result<(), EditInputError>;
+    type Reply = Result<(), StateError>;
 }
 
-impl<H: AgentHost> Sourced<H> for EditInput<H> {
+impl<H: AgentHost> Kind for EditInput<H> {
     const KIND: ActionKind = ActionKind::EditInput;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
+/// The reply carries the host's input type, so the command stays generic
+/// even though its fields do not mention `H`.
 pub struct RemoveInput<H: AgentHost> {
-    pub source: H::Source,
     pub id: InputId,
+    _host: PhantomData<H>,
+}
+
+impl<H: AgentHost> RemoveInput<H> {
+    pub fn new(id: InputId) -> Self {
+        Self {
+            id,
+            _host: PhantomData,
+        }
+    }
 }
 
 impl<H: AgentHost> Action for RemoveInput<H> {
-    type Reply = Result<Input<H::Source, H::Input>, RemoveInputError>;
+    type Reply = Result<Input<H::Source, H::Input>, StateError>;
 }
 
-impl<H: AgentHost> Sourced<H> for RemoveInput<H> {
+impl<H: AgentHost> Kind for RemoveInput<H> {
     const KIND: ActionKind = ActionKind::RemoveInput;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 /// Change a queued input's delivery, for example turning it into a steer.
+/// Generic for the same reason as [`RemoveInput`].
 pub struct RedirectInput<H: AgentHost> {
-    pub source: H::Source,
     pub id: InputId,
     pub delivery: Delivery,
+    _host: PhantomData<H>,
 }
 
-impl<H: AgentHost> Action for RedirectInput<H> {
-    type Reply = Result<Admitted<H::Source, H::Input>, RedirectInputError>;
-}
-
-impl<H: AgentHost> Sourced<H> for RedirectInput<H> {
-    const KIND: ActionKind = ActionKind::RedirectInput;
-
-    fn source(&self) -> &H::Source {
-        &self.source
+impl<H: AgentHost> RedirectInput<H> {
+    pub fn new(id: InputId, delivery: Delivery) -> Self {
+        Self {
+            id,
+            delivery,
+            _host: PhantomData,
+        }
     }
 }
 
+impl<H: AgentHost> Action for RedirectInput<H> {
+    type Reply = Result<Admitted<H::Source, H::Input>, StateError>;
+}
+
+impl<H: AgentHost> Kind for RedirectInput<H> {
+    const KIND: ActionKind = ActionKind::RedirectInput;
+}
+
 /// Reorder the ordinary queue. `before: None` moves the input to the end.
-pub struct MoveInput<H: AgentHost> {
-    pub source: H::Source,
+pub struct MoveInput {
     pub id: InputId,
     pub before: Option<InputId>,
 }
 
-impl<H: AgentHost> Action for MoveInput<H> {
-    type Reply = Result<(), MoveInputError>;
+impl Action for MoveInput {
+    type Reply = Result<(), StateError>;
 }
 
-impl<H: AgentHost> Sourced<H> for MoveInput<H> {
+impl Kind for MoveInput {
     const KIND: ActionKind = ActionKind::MoveInput;
+}
 
-    fn source(&self) -> &H::Source {
-        &self.source
+/// The admitted source has closed: its producer-bound and ephemeral pending
+/// inputs are withdrawn. Committed entries are never retracted. Generic
+/// because the reply names the host's input type.
+pub struct SourceClosed<H: AgentHost> {
+    _host: PhantomData<H>,
+}
+
+impl<H: AgentHost> SourceClosed<H> {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
-/// The source has closed: its producer-bound and ephemeral pending inputs
-/// are withdrawn. Committed entries are never retracted.
-pub struct SourceClosed<H: AgentHost> {
-    pub source: H::Source,
+impl<H: AgentHost> Default for SourceClosed<H> {
+    fn default() -> Self {
+        Self { _host: PhantomData }
+    }
 }
 
 impl<H: AgentHost> Action for SourceClosed<H> {
-    type Reply = Result<Withdrawn<H::Source, H::Input>, SourceClosedError>;
+    type Reply = Withdrawn<H::Source, H::Input>;
 }
 
-impl<H: AgentHost> Sourced<H> for SourceClosed<H> {
+impl<H: AgentHost> Kind for SourceClosed<H> {
     const KIND: ActionKind = ActionKind::SourceClosed;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 /// Stop names a run, so a late stop can't cancel its successor. Pending work
 /// stays queued and the queue pauses until [`Resume`].
-pub struct Stop<H: AgentHost> {
-    pub source: H::Source,
+pub struct Stop {
     pub run: RunId,
 }
 
-impl<H: AgentHost> Action for Stop<H> {
+impl Action for Stop {
     type Reply = Result<(), StopError>;
 }
 
-impl<H: AgentHost> Sourced<H> for Stop<H> {
+impl Kind for Stop {
     const KIND: ActionKind = ActionKind::Stop;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
-pub struct Resume<H: AgentHost> {
-    pub source: H::Source,
+pub struct Resume;
+
+impl Action for Resume {
+    type Reply = ();
 }
 
-impl<H: AgentHost> Action for Resume<H> {
-    type Reply = Result<(), ResumeError>;
-}
-
-impl<H: AgentHost> Sourced<H> for Resume<H> {
+impl Kind for Resume {
     const KIND: ActionKind = ActionKind::Resume;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 /// Compact at the next safe boundary. With `run`, only during that run: a
@@ -356,79 +295,57 @@ impl<H: AgentHost> Sourced<H> for Resume<H> {
 /// because an owner that asks from the run's events can't know whether the
 /// run ends first. Without `run`, compact including while idle. The reply is
 /// sent when the summary is applied or fails.
-pub struct Compact<H: AgentHost> {
-    pub source: H::Source,
+pub struct Compact {
     pub run: Option<RunId>,
 }
 
-impl<H: AgentHost> Action for Compact<H> {
-    type Reply = Result<Compaction, CompactError>;
+impl Action for Compact {
+    type Reply = Result<Compaction, CompactionError>;
 }
 
-impl<H: AgentHost> Sourced<H> for Compact<H> {
+impl Kind for Compact {
     const KIND: ActionKind = ActionKind::Compact;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 /// Stop the active run and accept no more commands.
-pub struct Shutdown<H: AgentHost> {
-    pub source: H::Source,
+pub struct Shutdown;
+
+impl Action for Shutdown {
+    type Reply = ();
 }
 
-impl<H: AgentHost> Action for Shutdown<H> {
-    type Reply = Result<(), ShutdownError>;
-}
-
-impl<H: AgentHost> Sourced<H> for Shutdown<H> {
+impl Kind for Shutdown {
     const KIND: ActionKind = ActionKind::Shutdown;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 /// Replaces the definition whole. `provider` is needed only when the new
 /// model is served by a different connection.
-pub struct ReplaceDefinition<H: AgentHost> {
-    pub source: H::Source,
+pub struct ReplaceDefinition {
     pub definition: AgentDefinition,
     pub provider: Option<Arc<dyn LanguageModelProvider>>,
 }
 
-impl<H: AgentHost> Action for ReplaceDefinition<H> {
+impl Action for ReplaceDefinition {
     type Reply = Result<DefinitionRevision, ReplaceDefinitionError>;
 }
 
-impl<H: AgentHost> Sourced<H> for ReplaceDefinition<H> {
+impl Kind for ReplaceDefinition {
     const KIND: ActionKind = ActionKind::ReplaceDefinition;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 pub struct Configure<H: AgentHost> {
-    pub source: H::Source,
     pub change: ConfigurationChange<H::Permissions>,
 }
 
 impl<H: AgentHost> Action for Configure<H> {
-    type Reply = Result<(), ConfigureError>;
+    type Reply = ();
 }
 
-impl<H: AgentHost> Sourced<H> for Configure<H> {
+impl<H: AgentHost> Kind for Configure<H> {
     const KIND: ActionKind = ActionKind::Configure;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 pub struct DynamicTools<H: AgentHost> {
-    pub source: H::Source,
     pub change: DynamicToolChange<H>,
 }
 
@@ -436,30 +353,21 @@ impl<H: AgentHost> Action for DynamicTools<H> {
     type Reply = Result<(), DynamicToolsError>;
 }
 
-impl<H: AgentHost> Sourced<H> for DynamicTools<H> {
+impl<H: AgentHost> Kind for DynamicTools<H> {
     const KIND: ActionKind = ActionKind::DynamicTools;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
-pub struct ResolveApproval<H: AgentHost> {
-    pub source: H::Source,
+pub struct ResolveApproval {
     pub call: ToolCallId,
     pub decision: ApprovalDecision,
 }
 
-impl<H: AgentHost> Action for ResolveApproval<H> {
+impl Action for ResolveApproval {
     type Reply = Result<(), ResolveApprovalError>;
 }
 
-impl<H: AgentHost> Sourced<H> for ResolveApproval<H> {
+impl Kind for ResolveApproval {
     const KIND: ActionKind = ActionKind::ResolveApproval;
-
-    fn source(&self) -> &H::Source {
-        &self.source
-    }
 }
 
 /// Read the session's current snapshot. Infallible, and answered while the
@@ -475,103 +383,103 @@ impl Action for ReadSnapshot {
 // variant; boxing it would only shrink a queue that holds one message.
 #[allow(clippy::large_enum_variant)]
 pub enum Mailbox<H: AgentHost> {
-    SubmitInput(Envelope<SubmitInput<H>>),
-    EditInput(Envelope<EditInput<H>>),
-    RemoveInput(Envelope<RemoveInput<H>>),
-    RedirectInput(Envelope<RedirectInput<H>>),
-    MoveInput(Envelope<MoveInput<H>>),
-    SourceClosed(Envelope<SourceClosed<H>>),
-    Stop(Envelope<Stop<H>>),
-    Resume(Envelope<Resume<H>>),
-    Compact(Envelope<Compact<H>>),
-    Shutdown(Envelope<Shutdown<H>>),
-    ReplaceDefinition(Envelope<ReplaceDefinition<H>>),
-    Configure(Envelope<Configure<H>>),
-    DynamicTools(Envelope<DynamicTools<H>>),
-    ResolveApproval(Envelope<ResolveApproval<H>>),
+    SubmitInput(Envelope<Sourced<H, SubmitInput<H>>>),
+    EditInput(Envelope<Sourced<H, EditInput<H>>>),
+    RemoveInput(Envelope<Sourced<H, RemoveInput<H>>>),
+    RedirectInput(Envelope<Sourced<H, RedirectInput<H>>>),
+    MoveInput(Envelope<Sourced<H, MoveInput>>),
+    SourceClosed(Envelope<Sourced<H, SourceClosed<H>>>),
+    Stop(Envelope<Sourced<H, Stop>>),
+    Resume(Envelope<Sourced<H, Resume>>),
+    Compact(Envelope<Sourced<H, Compact>>),
+    Shutdown(Envelope<Sourced<H, Shutdown>>),
+    ReplaceDefinition(Envelope<Sourced<H, ReplaceDefinition>>),
+    Configure(Envelope<Sourced<H, Configure<H>>>),
+    DynamicTools(Envelope<Sourced<H, DynamicTools<H>>>),
+    ResolveApproval(Envelope<Sourced<H, ResolveApproval>>),
     ReadSnapshot(Envelope<ReadSnapshot>),
 }
 
-impl<H: AgentHost> From<Envelope<SubmitInput<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<SubmitInput<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, SubmitInput<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, SubmitInput<H>>>) -> Self {
         Self::SubmitInput(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<EditInput<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<EditInput<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, EditInput<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, EditInput<H>>>) -> Self {
         Self::EditInput(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<RemoveInput<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<RemoveInput<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, RemoveInput<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, RemoveInput<H>>>) -> Self {
         Self::RemoveInput(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<RedirectInput<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<RedirectInput<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, RedirectInput<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, RedirectInput<H>>>) -> Self {
         Self::RedirectInput(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<MoveInput<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<MoveInput<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, MoveInput>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, MoveInput>>) -> Self {
         Self::MoveInput(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<SourceClosed<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<SourceClosed<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, SourceClosed<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, SourceClosed<H>>>) -> Self {
         Self::SourceClosed(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<Stop<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<Stop<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, Stop>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, Stop>>) -> Self {
         Self::Stop(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<Resume<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<Resume<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, Resume>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, Resume>>) -> Self {
         Self::Resume(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<Compact<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<Compact<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, Compact>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, Compact>>) -> Self {
         Self::Compact(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<Shutdown<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<Shutdown<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, Shutdown>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, Shutdown>>) -> Self {
         Self::Shutdown(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<ReplaceDefinition<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<ReplaceDefinition<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, ReplaceDefinition>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, ReplaceDefinition>>) -> Self {
         Self::ReplaceDefinition(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<Configure<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<Configure<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, Configure<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, Configure<H>>>) -> Self {
         Self::Configure(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<DynamicTools<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<DynamicTools<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, DynamicTools<H>>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, DynamicTools<H>>>) -> Self {
         Self::DynamicTools(envelope)
     }
 }
 
-impl<H: AgentHost> From<Envelope<ResolveApproval<H>>> for Mailbox<H> {
-    fn from(envelope: Envelope<ResolveApproval<H>>) -> Self {
+impl<H: AgentHost> From<Envelope<Sourced<H, ResolveApproval>>> for Mailbox<H> {
+    fn from(envelope: Envelope<Sourced<H, ResolveApproval>>) -> Self {
         Self::ResolveApproval(envelope)
     }
 }
@@ -637,20 +545,21 @@ impl<H: AgentHost> SessionHandle<H> {
     ) -> Result<Reply, PromptError> {
         let (completion, reply) = oneshot::channel();
         let admitted = self
-            .request(SubmitInput {
+            .request(Sourced {
                 source,
-                id: InputId::new(),
-                payload,
-                delivery,
-                policy,
-                completion: Some(completion),
+                action: SubmitInput {
+                    id: InputId::new(),
+                    payload,
+                    delivery,
+                    policy,
+                    completion: Some(completion),
+                },
             })
             .await
-            .map_err(|_| InputError::from(AdmissionError::Closed))?;
+            .map_err(|_| AdmissionError::Closed)?;
+        let admitted = admitted?;
         admitted?;
-        reply
-            .await
-            .map_err(|_| InputError::from(AdmissionError::Closed))?
+        reply.await.map_err(|_| AdmissionError::Closed)?
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot, DeliveryError> {

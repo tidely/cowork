@@ -148,8 +148,9 @@ What stays out of the definition:
 
 ### Requests
 
-The session is driven only by commands. Each command carries a source, and
-inputs carry their own `InputId`. The source is host-defined: a participant, a
+The session is driven only by commands. Each command is an action wrapped
+with the source that sent it, and inputs carry their own `InputId`. The source
+is host-defined: a participant, a
 schedule, a webhook, a parent agent, or an extension. It travels with
 everything the command produces: inbox entries, conversation entries, the run it
 starts, and the authorization of every tool call in that run.

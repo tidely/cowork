@@ -55,21 +55,17 @@ async fn requests_are_assembled_from_definition_configuration_and_conversation()
 
     harness
         .request(Configure {
-            source: "human".into(),
             change: ConfigurationChange::Sampling(Sampling {
                 temperature: Some(0.2),
                 ..Sampling::default()
             }),
         })
-        .await
-        .unwrap();
+        .await;
     harness
         .request(Configure {
-            source: "human".into(),
             change: ConfigurationChange::Permissions(Mode::Deny),
         })
-        .await
-        .unwrap();
+        .await;
     harness.submit("second", Delivery::Queue).await;
     let second = recv(&mut requests).await;
     assert_eq!(second.request.temperature, Some(0.2));
@@ -90,7 +86,6 @@ async fn requests_are_assembled_from_definition_configuration_and_conversation()
     let replaced = AgentDefinition::new(LanguageModel::new("other")).instructions("system");
     let response = harness
         .request(ReplaceDefinition {
-            source: "human".into(),
             definition: replaced,
             provider: None,
         })
@@ -169,7 +164,6 @@ async fn dynamic_tools_are_found_with_search_and_run_through_call_tool() {
     let mut harness = Harness::start(session, handle);
     harness
         .request(DynamicTools {
-            source: "human".into(),
             change: DynamicToolChange::add(Echo),
         })
         .await
@@ -177,7 +171,6 @@ async fn dynamic_tools_are_found_with_search_and_run_through_call_tool() {
     assert!(matches!(
         harness
             .request(DynamicTools {
-                source: "human".into(),
                 change: DynamicToolChange::add(Work),
             })
             .await,
@@ -249,7 +242,6 @@ async fn dynamic_tools_are_found_with_search_and_run_through_call_tool() {
 
     harness
         .request(DynamicTools {
-            source: "human".into(),
             change: DynamicToolChange::Remove("echo".into()),
         })
         .await
@@ -282,7 +274,6 @@ async fn sessions_without_dynamic_tools_offer_only_their_own() {
     assert!(matches!(
         harness
             .request(DynamicTools {
-                source: "human".into(),
                 change: DynamicToolChange::add(Echo),
             })
             .await,
