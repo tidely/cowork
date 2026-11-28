@@ -271,7 +271,7 @@ impl Thread {
 impl Authorized<'_, EditDraft> {
     pub(crate) fn edit<R>(self, f: impl FnOnce(&mut ThreadDraft) -> R) -> R {
         let result = f(&mut self.thread.draft);
-        self.thread.flush_draft();
+        self.thread.flush_draft(Some(self.actor));
         result
     }
 
@@ -312,7 +312,7 @@ impl Authorized<'_, ControlGeneration> {
             });
         }
         let result = f(&mut self.thread.draft);
-        self.thread.flush_draft();
+        self.thread.flush_draft(None);
         Ok(result)
     }
 
@@ -322,7 +322,7 @@ impl Authorized<'_, ControlGeneration> {
     }
 
     pub(crate) fn request_submit_mode(self, mode: protocol::SubmissionMode) -> bool {
-        self.thread.flush_draft();
+        self.thread.flush_draft(Some(self.actor));
         let sequence = self.thread.submission_count();
         self.thread.request(match mode {
             protocol::SubmissionMode::Steering => {

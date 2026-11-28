@@ -58,6 +58,8 @@ impl Thread {
             project_folders: _,
             project_mode: _,
             project: _,
+            // Memory-only, dropped: a typing badge lives only while shared.
+            typing: _,
         } = self;
         if *ownership == ThreadOwnership::Remote {
             return Some(UnloadBlocker::Joined);

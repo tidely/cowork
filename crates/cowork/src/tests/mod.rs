@@ -84,6 +84,7 @@ mod threads;
 mod timeline_bench;
 mod timeline_virtualization;
 mod tool_approval;
+mod typing;
 
 impl Thread {
     fn from_welcome(

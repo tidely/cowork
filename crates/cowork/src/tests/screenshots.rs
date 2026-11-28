@@ -24,13 +24,15 @@
 mod comments;
 mod draft_chip;
 mod opening;
+mod typing;
 mod web_access;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use gpui::{
-    App, AppContext as _, Entity, HeadlessAppContext, Pixels, Size, Window, WindowHandle, px, size,
+    App, AppContext as _, Entity, HeadlessAppContext, MouseMoveEvent, Pixels, PlatformInput, Point,
+    Size, Window, WindowHandle, px, size,
 };
 use gpui_component::Root;
 use uuid::Uuid;
@@ -46,6 +48,7 @@ const SCENES: &[(&str, Scene)] = &[
     ("comments", comments::scene),
     ("draft-chip", draft_chip::scene),
     ("opening", opening::scene),
+    ("typing", typing::scene),
     ("web-access", web_access::scene),
 ];
 
@@ -229,15 +232,61 @@ impl Stage {
         self.cx.run_until_parked();
     }
 
-    /// Draws the window as it is now and saves it as `<name>.png` in the
-    /// scene's folder, returning the path.
-    pub(super) fn capture(&mut self, name: &str) -> anyhow::Result<PathBuf> {
+    /// Draws the window without saving, so a later advance moves animations
+    /// that started on this frame.
+    pub(super) fn draw(&mut self) -> anyhow::Result<()> {
         self.cx.run_until_parked();
         self.cx.update_window(self.window.into(), |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
         })?;
-        let mut image = self.cx.capture_screenshot(self.window.into())?;
+        Ok(())
+    }
+
+    /// Moves the pointer, in logical pixels, and lets a tooltip's delay elapse.
+    ///
+    /// The delay starts when a frame sees the pointer on the element, so draw
+    /// once before advancing the clock.
+    pub(super) fn hover(&mut self, position: Point<Pixels>) -> anyhow::Result<()> {
+        self.cx.update_window(self.window.into(), |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: gpui::Modifiers::default(),
+                }),
+                cx,
+            );
+        })?;
+        self.draw()?;
+        self.advance(Duration::from_millis(600));
+        Ok(())
+    }
+
+    /// The window's pixels as the renderer produced them, before the resize
+    /// [`Stage::capture`] applies. The test window draws at scale 2.
+    pub(super) fn frame(&mut self) -> anyhow::Result<image::RgbaImage> {
+        self.draw()?;
+        self.cx.capture_screenshot(self.window.into())
+    }
+
+    pub(super) fn save_image(
+        &self,
+        name: &str,
+        image: &image::RgbaImage,
+    ) -> anyhow::Result<PathBuf> {
+        let path = self.dir.join(format!("{name}.png"));
+        image
+            .save(&path)
+            .with_context(|| format!("saving {}", path.display()))?;
+        println!("captured {}", path.display());
+        Ok(path)
+    }
+
+    /// Draws the window as it is now and saves it as `<name>.png` in the
+    /// scene's folder, returning the path.
+    pub(super) fn capture(&mut self, name: &str) -> anyhow::Result<PathBuf> {
+        let mut image = self.frame()?;
         let (width, height) = self.resolution.pixels();
         if image.dimensions() != (width, height) {
             image = image::imageops::resize(

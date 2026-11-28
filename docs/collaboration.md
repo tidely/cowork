@@ -118,6 +118,17 @@ the pointer leaves the avatar, and anything it mentions can be done elsewhere.
 Join and leave times are what this client saw, kept in memory only, so a
 collaborator never sees when those already present joined.
 
+The top bar stacks the people connected to the open chat, in join order, up to
+five and then "+N". A remote participant who can edit the draft shows a typing
+chip on that avatar from their first edit until three seconds after their last,
+and while it is showing they sit at the front of the stack (still in join order
+among other typists). Someone hidden in the overflow takes a visible slot for
+that time. The chip is derived from the draft update itself, on each replica:
+the local user never sees their own, a read-only peer has none, and a host
+update that only submits or removes an empty item is not an edit. Hovering the
+avatar while the chip is showing says "{Name} is typing"; the card adds
+"Typing" beside "In the draft".
+
 ### Creating prompt blocks
 
 Independent prompts are the default. When the draft is empty, every editing
@@ -612,8 +623,9 @@ broadcasts unchanged, except the peer-specific `Welcome`, `Rejected`,
 `PermissionDenied`, and `DraftReset`. A `PermissionDenied` carries the
 participant, the operation, and a reason (`NotParticipant`,
 `InsufficientMode`, `HostOnly`, or `StaleDraftGeneration`) and leaves the
-connection open. Draft updates from the host and from other participants are
-broadcast untagged; generations tag only collaborator requests.
+connection open. A draft update is broadcast with the participant whose edit
+it is, or with no author when the host is only bookkeeping, so every replica
+can tell those apart. Generations tag only collaborator requests.
 
 ## Validation
 

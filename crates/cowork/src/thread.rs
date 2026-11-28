@@ -19,6 +19,7 @@ mod permissions;
 pub(crate) mod sharing;
 #[path = "submission.rs"]
 pub(crate) mod submission;
+pub(crate) mod typing;
 mod unload;
 pub(crate) use onboarding::OnboardingIntro;
 pub(crate) use permissions::{
@@ -190,6 +191,9 @@ pub(crate) struct Thread {
     /// `projects.rs`. Local organization only: saved with the host's own
     /// thread and never sent to collaborators, so a mirror has none.
     project: Option<ProjectId>,
+    /// Remote draft edits recent enough to show a typing badge. Not saved
+    /// and not sent: each replica derives it from the edits it applies.
+    typing: typing::TypingState,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -344,6 +348,7 @@ impl Thread {
             project_folders: Vec::new(),
             project_mode: ProjectMode::default(),
             project: None,
+            typing: typing::TypingState::default(),
         }
     }
 
@@ -652,6 +657,7 @@ impl Thread {
             project_folders: Vec::new(),
             project_mode: ProjectMode::default(),
             project: None,
+            typing: typing::TypingState::default(),
         };
         thread
             .apply_welcome(prepared, cx)
@@ -939,13 +945,19 @@ impl Thread {
 
     /// Sends the draft's local changes to whoever else has a copy: every
     /// collaborator when hosting, the host when mirroring.
-    pub(crate) fn flush_draft(&mut self) {
+    ///
+    /// `author` names a person's edit. Host bookkeeping (a submission, an
+    /// empty item removed on leave) passes `None`, so it is not shown as typing.
+    pub(crate) fn flush_draft(&mut self, author: Option<ParticipantId>) {
         let Some(update) = self.draft.take_local_update() else {
             return;
         };
         match &self.sharing {
             ThreadSharing::Shared { .. } => {
-                self.publish(protocol::HostMessage::DraftUpdate(update));
+                self.publish(protocol::HostMessage::DraftUpdate {
+                    author: author.map(ParticipantId::into_bytes),
+                    update,
+                });
             }
             ThreadSharing::Connected { .. } => {
                 self.request(protocol::CollaboratorMessage::DraftUpdate {
@@ -975,6 +987,7 @@ impl Thread {
         generation: u64,
         update: Vec<u8>,
     ) -> anyhow::Result<()> {
+        self.clear_observed_author();
         anyhow::ensure!(self.is_host(), "only the host accepts collaborator updates");
         if author != self.participant_id && !self.participants.contains(&author) {
             return Err(PermissionDenied {
@@ -1015,7 +1028,10 @@ impl Thread {
         let before = self.draft.doc.items();
         let attachments_before = self.draft.attachment_records();
         self.draft.doc.apply_update(&update)?;
-        self.publish(protocol::HostMessage::DraftUpdate(update));
+        self.publish(protocol::HostMessage::DraftUpdate {
+            author: Some(author.into_bytes()),
+            update,
+        });
         self.draft.doc.validate()?;
         let after = self.draft.doc.items();
         ::draft::verify_change(&before, &after, author.as_uuid())?;
@@ -1052,6 +1068,7 @@ impl Thread {
         for id in complete {
             self.store_upload(author, id)?;
         }
+        self.observe_remote_author(Some(author));
         Ok(())
     }
 
@@ -1326,7 +1343,7 @@ impl Thread {
                 && !self.draft.has_announced_reads_into(id)
                 && self.draft.remove_if_empty(id)
             {
-                self.flush_draft();
+                self.flush_draft(None);
             }
         }
     }
@@ -1363,7 +1380,7 @@ impl Thread {
         for id in unfinished {
             self.draft.drop_file(id);
         }
-        self.flush_draft();
+        self.flush_draft(None);
 
         let focus = self
             .draft
@@ -1579,6 +1596,7 @@ impl Thread {
         event: protocol::HostMessage,
         cx: &mut impl AppContext,
     ) -> anyhow::Result<()> {
+        self.clear_observed_author();
         match event {
             protocol::HostMessage::Welcome(welcome) => self.try_rebase(*welcome, cx)?,
             // Only ever sent in place of the first `Welcome`, which the join
@@ -1594,12 +1612,14 @@ impl Thread {
                 self.peer_permissions.set_default_mode(mode);
                 self.prune_unaccepted_uploads();
                 self.clear_read_only_presence(cx);
+                self.clear_readonly_typing();
             }
             protocol::HostMessage::PeerModeOverrideChanged { participant, mode } => {
                 self.peer_permissions
                     .set_override(ParticipantId::from_bytes(participant), mode);
                 self.prune_unaccepted_uploads();
                 self.clear_read_only_presence(cx);
+                self.clear_readonly_typing();
             }
             protocol::HostMessage::ParticipantJoined {
                 participant,
@@ -1621,6 +1641,7 @@ impl Thread {
                 }
                 self.profiles
                     .insert(participant, Profile::from_protocol(profile));
+                self.refresh_participant_stack();
             }
             protocol::HostMessage::ProfileChanged {
                 participant,
@@ -1642,6 +1663,7 @@ impl Thread {
                 self.draft.presence.remove(&participant);
                 self.peer_permissions.set_override(participant, None);
                 self.peer_draft_generations.remove(&participant);
+                self.clear_participant_typing(participant);
             }
             protocol::HostMessage::Presence {
                 participant,
@@ -1677,9 +1699,10 @@ impl Thread {
             protocol::HostMessage::ModelSelected(model) => {
                 self.model = Some(model);
             }
-            protocol::HostMessage::DraftUpdate(update) => {
-                if let Err(error) = self.draft.doc.apply_update(&update) {
-                    eprintln!("failed to apply a draft update: {error:#}");
+            protocol::HostMessage::DraftUpdate { author, update } => {
+                match self.draft.doc.apply_update(&update) {
+                    Ok(()) => self.observe_remote_author(author.map(ParticipantId::from_bytes)),
+                    Err(error) => eprintln!("failed to apply a draft update: {error:#}"),
                 }
             }
             protocol::HostMessage::ThreadTitled(title) => self.summary.title = title,
