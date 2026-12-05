@@ -70,11 +70,16 @@ window adds nothing.
   Don't judge exact line breaks or font rendering from a screenshot.
 - wgpu needs a GPU adapter. Without one, `WgpuHeadlessRenderer::new` fails
   and the scene reports it.
-- Time is simulated, so animations are drawn at their first frame.
+- Time is simulated, so animations are drawn at their first frame. A dialog
+  shows only its backdrop until you `draw`, then `advance` past its entrance
+  (see `settle_entrance` in `menus.rs`).
 - GPUI's test window is fixed at scale 2, so other scales are resized from
   a 2x frame rather than laid out at that scale. Hairlines and hinting can
   differ slightly from a real 1x display.
-- There is no element lookup or pointer input yet. Reach states through
-  `Cowork` methods, not clicks.
+- There is no element lookup. `stage.hover` and `stage.click` take logical
+  positions, read off an earlier capture or found by pixel color
+  (`typing.rs`), so they break when the layout moves. Reach states through
+  `Cowork` methods where one exists; click only for what has none, such as
+  opening a menu.
 - Scenes show, they don't assert. Cover behaviour with a `#[gpui::test]`
   as `AGENTS.md` describes, and use scenes to see it.

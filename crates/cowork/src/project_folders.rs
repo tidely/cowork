@@ -219,6 +219,7 @@ impl ProjectFolders {
                 .item(
                     PopupMenuItem::new("Remove from chat")
                         .icon(IconName::Trash)
+                        .danger()
                         .on_click(move |_, window, cx| remove(&remove_path, window, cx)),
                 )
             })

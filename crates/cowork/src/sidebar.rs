@@ -377,6 +377,7 @@ impl ProjectRow {
             menu.item(
                 PopupMenuItem::new("Remove project")
                     .icon(AssetIconName::Trash)
+                    .danger()
                     .on_click(move |event, window, cx| on_remove(event, window, cx)),
             )
         })

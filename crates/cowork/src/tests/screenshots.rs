@@ -23,6 +23,8 @@
 
 mod comments;
 mod draft_chip;
+mod file_change;
+mod menus;
 mod opening;
 mod typing;
 mod web_access;
@@ -47,6 +49,8 @@ type Scene = fn(&SceneContext) -> anyhow::Result<()>;
 const SCENES: &[(&str, Scene)] = &[
     ("comments", comments::scene),
     ("draft-chip", draft_chip::scene),
+    ("file-change", file_change::scene),
+    ("menus", menus::scene),
     ("opening", opening::scene),
     ("typing", typing::scene),
     ("web-access", web_access::scene),
@@ -261,6 +265,39 @@ impl Stage {
         self.draw()?;
         self.advance(Duration::from_millis(600));
         Ok(())
+    }
+
+    /// Presses and releases `button` at `position`, in logical pixels, and
+    /// runs what the click starts, such as opening a menu.
+    pub(super) fn click(
+        &mut self,
+        position: Point<Pixels>,
+        button: gpui::MouseButton,
+    ) -> anyhow::Result<()> {
+        self.draw()?;
+        self.cx.update_window(self.window.into(), |_, window, cx| {
+            let modifiers = gpui::Modifiers::default();
+            window.dispatch_event(
+                PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })?;
+        self.draw()
     }
 
     /// The window's pixels as the renderer produced them, before the resize
