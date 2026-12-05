@@ -78,7 +78,7 @@ gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.15" }
 futures = "0.3"
 # Parses HTTP-date `Retry-After` values in the provider clients.
 httpdate = "1"
-iroh = "1.4.1"
+iroh = "1.5.0"
 itertools = "0.14"
 libc = "0.2"
 # Contains the agent's commands with the operating system's own sandbox:
