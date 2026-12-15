@@ -16,7 +16,7 @@ use language_model::{LanguageModel, LanguageModelProvider};
 async fn example(provider: impl LanguageModelProvider + 'static) -> Result<(), AgentError> {
     let definition = AgentDefinition::new(LanguageModel::new("model"))
         .instructions("Answer concisely.");
-    let agent = Agent::builder(provider, definition).build().await?;
+    let agent = Agent::builder(provider, definition).build()?;
     println!("{}", agent.prompt("Hello").await?.text());
     agent.close().await?;
     Ok(())
@@ -24,9 +24,12 @@ async fn example(provider: impl LanguageModelProvider + 'static) -> Result<(), A
 ```
 
 The managed `Agent` above is the simple API. Programs with their own sources,
-inputs, tools, or approvals implement `AgentHost` and drive an `AgentSession`
-through a `SessionHandle`; `crates/agent/examples/agent.rs` shows a host with
-tools, approvals, a policy change, and a dynamic tool.
+inputs, tools, or approvals implement `AgentHost`, build the session with
+`AgentBuilder::new(host, provider, definition)`, and start it with `spawn()` (or
+`spawn_on(&runtime)` from outside Tokio, as Cowork does from GPUI). That returns
+a `SessionHandle` for commands and an `AgentEvents` stream; nothing else needs
+starting or joining. `crates/agent/examples/agent.rs` shows a host with tools,
+approvals, a policy change, and a dynamic tool.
 
 ## The host
 
@@ -34,7 +37,9 @@ tools, approvals, a policy change, and a dynamic tool.
 request `Source`, the typed model-visible `Input`, the per-call `Access`, and the
 live `Permissions`. `admit` sees every request with its source before the session
 acts on it, `authorize` answers `Allow`, `Deny`, or `Ask` for one call, and
-`describe_permissions` puts the policy in words for the model. A tool whose
+`describe_permissions` puts the policy in words for the model. `on_event` sees
+each event on the session owner before anyone receives it, for state that must
+not race the stream, and can ask to compact before the run's next request. A tool whose
 `Context` is `T` registers when the host implements `AsRef<T>`.
 
 `BasicHost` covers single-user programs, with `ToolPermissions` by tool name.
@@ -56,10 +61,12 @@ receiver is dropped, so the session's `reply.send` returns `Err`.
 the delivery semantics of [agent-input](../agent-input/README.md); `Stop { run }`
 pauses the queue until `Resume`.
 
-Closing every handle drains accepted runnable work and returns the conversation
-plus any paused pending inputs. `Shutdown` stops the active run and returns
-retained work. Aborting the driver is hard teardown, without a terminal event. A
-dropped `request` future does not withdraw a command already sent.
+Closing every handle drains accepted runnable work and stops the session;
+`AgentEvents::finish` then returns the conversation plus any paused pending
+inputs. `Shutdown` stops the active run and returns retained work. A runtime
+shut down under the driver is hard teardown, without a terminal event, and
+`finish` fails. A dropped `request` future does not withdraw a command already
+sent. A handle kept where the session itself holds it keeps it running.
 
 Every accepted tool call gets one correlated result, including denied and
 undispatched calls; a stopped in-flight call's result says execution may have
@@ -67,8 +74,10 @@ started. No call is retried.
 
 ## Events
 
-The event callback receives monotonic `AgentEvent`s. It is synchronous; forward
-events rather than doing expensive work in it. `MessageCommitted` carries the
+`AgentEvents` yields monotonic `AgentEvent`s and ends when the session stops.
+Unread events buffer without bound; drop the stream if they don't matter. Work
+that must happen before the session's next step belongs in
+`AgentHost::on_event`, not in a stream consumer. `MessageCommitted` carries the
 entry and its index, and a replica applies them with `Conversation::apply`.
 Conversation appends validate a whole batch: IDs are unique, results match
 outstanding calls, and no conversational message precedes the remaining results.
@@ -96,12 +105,13 @@ reported as `CompactionFailed`, not a failed run.
 
 Cowork does not use the JSONL log: it saves chats in SQLite (see
 `docs/sqlite-storage.md`) and reuses only the `persistence::record` types
-(`StoredEntry`, `StoredCompaction`) as the stored and wire form of entries. The
-managed `Agent` is the user of `persistence::JsonlLog`, opted into with
-`.create_at(path)`, `.resume_from(path)`, or `.open_or_create(path)`.
+(`StoredEntry`, `StoredCompaction`) as the stored and wire form of entries. 
+`persistence::JsonlLog` is for other programs: `JsonlLog::create` starts a log,
+`JsonlLog::open` returns it with the `LoadedSession` that `AgentBuilder::resume`
+continues, and the program records each event it reads from `AgentEvents`.
 
-The log is an optional Tokio-backed writer fed from the event callback; no
-operation waits for its writes, and `finish().await` reports background failures.
+The log is a Tokio-backed writer; no operation waits for its writes, and
+`finish().await` reports background failures.
 `updates.jsonl` is the append-only transcript of every recorded event, including
 across compaction. `chat_history.jsonl` is a derived model-context view, replaced
 on compaction and rebuilt from the transcript on open. `persistence::load`
@@ -110,7 +120,7 @@ ignored on load and removed on reopen, while complete corrupt lines or unknown
 schemas are errors. Only one writer may own a directory.
 
 Queued inputs, pending approvals, and delivered context snapshots are not
-persisted. After a crash, `with_interrupted_conversation` settles calls the log
+persisted. After a crash, `AgentBuilder::resume` settles calls the log
 never saw start (`LoadedSession::started_calls`) as not run, since authorization
 comes before dispatch; a call that may have started is refused and needs
 explicit recovery. The runtime never re-executes a call.

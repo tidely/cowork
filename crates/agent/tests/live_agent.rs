@@ -5,8 +5,6 @@
 //!
 //! cargo test -p agent --test live_agent -- --ignored --nocapture
 
-use std::sync::Arc;
-
 use agent::tool::{Tool, ToolCall, ToolError};
 use agent::{
     Agent, AgentDefinition, DynamicToolChange, DynamicTools, EventKind, Sourced, ToolPermissions,
@@ -15,7 +13,7 @@ use agent::{
     Ollama,
     model::{LanguageModel, Thinking},
 };
-use parking_lot::Mutex;
+use futures::{FutureExt as _, StreamExt as _};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -74,19 +72,11 @@ async fn base_and_dynamic_tools_run_against_ollama() {
              When asked for a number, reply with just that number.",
         )
         .thinking(Thinking::Disabled);
-    let started = Arc::new(Mutex::new(Vec::new()));
-    let observed = started.clone();
-    let agent = Agent::builder(Ollama::new(&base).unwrap(), definition)
+    let mut agent = Agent::builder(Ollama::new(&base).unwrap(), definition)
         .tool(Add)
         .unwrap()
         .permissions(ToolPermissions::allow_all())
-        .on_event(move |event| {
-            if let EventKind::ToolStarted { tool, .. } = event.kind {
-                observed.lock().push(tool);
-            }
-        })
         .build()
-        .await
         .unwrap();
 
     let reply = agent
@@ -118,7 +108,13 @@ async fn base_and_dynamic_tools_run_against_ollama() {
     println!("multiply: {}", reply.text());
     assert!(reply.text().contains("408"), "{}", reply.text());
 
-    let started = started.lock().clone();
+    // Every event of a finished run is already in the stream.
+    let mut started = Vec::new();
+    while let Some(Some(event)) = agent.events().next().now_or_never() {
+        if let EventKind::ToolStarted { tool, .. } = event.kind {
+            started.push(tool);
+        }
+    }
     println!("tools started: {started:?}");
     assert!(started.iter().any(|tool| tool == "add"));
     assert!(started.iter().any(|tool| tool == "multiply"));

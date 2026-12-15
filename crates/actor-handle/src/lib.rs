@@ -99,6 +99,12 @@ impl<M> ActorHandle<M> {
         (Self { sender }, receiver)
     }
 
+    /// Whether the actor has stopped taking commands: it closed its mailbox
+    /// or dropped it.
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     /// Queues `message` and waits for the actor's reply.
     pub async fn request<T>(&self, message: T) -> Result<T::Reply, DeliveryError>
     where

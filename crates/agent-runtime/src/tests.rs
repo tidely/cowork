@@ -14,6 +14,8 @@ use language_model::{
     StreamEvent, ToolArguments, ToolCall, ToolCallId, ToolResultContent,
 };
 use parking_lot::Mutex;
+
+use crate::session::AgentSession;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};

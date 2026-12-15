@@ -21,13 +21,13 @@ use tool_runtime::{CallControl, ToolError, ToolErrorKind, ToolProgress, TypedToo
 use crate::{
     AdmissionError, AgentDefinition, AgentHost, ApprovalDecision, Compact, Compaction,
     CompactionError, Configuration, ConfigurationChange, Conversation, ConversationError,
-    DefinitionRevision, DynamicToolChange, DynamicTools, DynamicToolsError, Entry, Grant,
+    DefinitionRevision, DynamicToolChange, DynamicTools, DynamicToolsError, Entry, Followup, Grant,
     InputError, Kind, Mailbox, Origin, PromptError, RenderInput, ReplaceDefinition,
     ReplaceDefinitionError, Reply, ResolveApproval, ResolveApprovalError, SessionHandle, Snapshot,
     StopError, SubmitInput,
     context::{
-        self, ContextSection, ContextUpdate, DynamicToolsSection, ErasedSection, ModelSection,
-        SessionView, ToolPolicySection,
+        self, ContextUpdate, DynamicToolsSection, ErasedSection, ModelSection, SessionView,
+        ToolPolicySection,
     },
     executor::{self, CallScope, ExecutionEvent},
     model,
@@ -213,10 +213,10 @@ pub(crate) enum WorkEvent<A> {
     Tool(ExecutionEvent<A>),
 }
 
-/// A single-owner session driver. The host polls `run` (or spawns and joins
-/// it), sends requests through its handle, and forwards the synchronous event
-/// callback to UI, network, or journal channels.
-pub struct AgentSession<H: AgentHost> {
+/// A single-owner session driver. [`AgentBuilder`](crate::AgentBuilder)
+/// builds one and spawns `run`; everything else reaches it through a
+/// [`SessionHandle`].
+pub(crate) struct AgentSession<H: AgentHost> {
     host: Arc<H>,
     provider: Arc<dyn LanguageModelProvider>,
     definition: AgentDefinition,
@@ -251,8 +251,8 @@ impl<H: AgentHost> AgentSession<H> {
     /// for the session's whole life, so the prompt prefix stays cacheable.
     /// Tools that come and go are dynamic tools; see
     /// [`without_dynamic_tools`](Self::without_dynamic_tools). The built-in
-    /// context sections are installed; add others with `with_section`.
-    pub fn new(
+    /// context sections are installed; add others with `with_sections`.
+    pub(crate) fn new(
         host: Arc<H>,
         provider: Arc<dyn LanguageModelProvider>,
         definition: AgentDefinition,
@@ -304,7 +304,7 @@ impl<H: AgentHost> AgentSession<H> {
 
     /// Leaves out `search_tools` and `call_tool`, so the session has only its
     /// base tools and refuses `DynamicTools` requests.
-    pub fn without_dynamic_tools(mut self) -> Self {
+    pub(crate) fn without_dynamic_tools(mut self) -> Self {
         self.dynamic_tools = false;
         self.tools = Arc::new(ToolSnapshot::new(
             &self.registry,
@@ -314,15 +314,15 @@ impl<H: AgentHost> AgentSession<H> {
         self
     }
 
-    /// Adds a host context section, rendered after the built-in ones.
-    pub fn with_section(mut self, section: impl ContextSection<H>) -> Self {
-        self.sections.push(Box::new(section));
+    /// Adds host context sections, rendered after the built-in ones.
+    pub(crate) fn with_sections(mut self, sections: Vec<Box<dyn ErasedSection<H>>>) -> Self {
+        self.sections.extend(sections);
         self
     }
 
     /// Restore a saved conversation before starting the owner. Unresolved
     /// historical calls require explicit recovery, never re-execution.
-    pub fn with_conversation(
+    pub(crate) fn with_conversation(
         mut self,
         conversation: Conversation<H::Source>,
         next_sequence: u64,
@@ -342,7 +342,7 @@ impl<H: AgentHost> AgentSession<H> {
     /// started is refused; it needs explicit recovery, never re-execution.
     /// `started` says which calls were dispatched (see
     /// `LoadedSession::started_calls`).
-    pub fn with_interrupted_conversation(
+    pub(crate) fn with_interrupted_conversation(
         mut self,
         mut conversation: Conversation<H::Source>,
         next_sequence: u64,
@@ -372,7 +372,8 @@ impl<H: AgentHost> AgentSession<H> {
         Ok(self)
     }
 
-    pub fn conversation(&self) -> &Conversation<H::Source> {
+    #[cfg(test)]
+    pub(crate) fn conversation(&self) -> &Conversation<H::Source> {
         &self.conversation
     }
 
@@ -384,7 +385,7 @@ impl<H: AgentHost> AgentSession<H> {
     /// Closing all handles drains accepted runnable work, then returns. Explicit
     /// shutdown cancels the active run and returns retained queued work. Aborting
     /// this future is hard teardown, not a settled stop; join after shutdown.
-    pub async fn run(mut self, mut emit: impl FnMut(AgentEvent<H>)) -> SessionResult<H> {
+    pub(crate) async fn run(mut self, mut emit: impl FnMut(AgentEvent<H>)) -> SessionResult<H> {
         for (index, entry) in std::mem::take(&mut self.recovered) {
             self.emit(EventKind::MessageCommitted { index, entry }, &mut emit);
         }
@@ -1290,11 +1291,17 @@ impl<H: AgentHost> AgentSession<H> {
     fn emit(&mut self, kind: EventKind<H>, emit: &mut impl FnMut(AgentEvent<H>)) {
         let sequence = self.sequence;
         self.sequence += 1;
-        emit(AgentEvent {
+        let event = AgentEvent {
             sequence,
             run: self.active.as_ref().map(|active| active.id),
             kind,
-        });
+        };
+        if self.host.on_event(&event) == Followup::Compact && event.run.is_some() && !self.closing {
+            // Nobody waits for the reply, as with a posted `Compact`.
+            let (reply, _) = oneshot::channel();
+            self.compaction_requests.push(reply);
+        }
+        emit(event);
     }
 }
 

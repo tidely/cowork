@@ -12,7 +12,6 @@ actor-handle.workspace = true
 agent-input.workspace = true
 language-model.workspace = true
 tool-runtime.workspace = true
-parking_lot.workspace = true
 futures.workspace = true
 serde_json.workspace = true
 serde.workspace = true
@@ -20,5 +19,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "fs", "io-util"] }
 
 [dev-dependencies]
+parking_lot.workspace = true
 schemars.workspace = true
 tokio = { workspace = true, features = ["time"] }

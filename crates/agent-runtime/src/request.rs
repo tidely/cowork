@@ -562,6 +562,12 @@ impl<H: AgentHost> SessionHandle<H> {
         reply.await.map_err(|_| AdmissionError::Closed)?
     }
 
+    /// Whether the session has stopped taking commands: it is shutting down
+    /// or has stopped. A newer session's handle is never closed by this one.
+    pub fn is_closed(&self) -> bool {
+        self.commands.is_closed()
+    }
+
     pub async fn snapshot(&self) -> Result<Snapshot, DeliveryError> {
         self.request(ReadSnapshot).await
     }

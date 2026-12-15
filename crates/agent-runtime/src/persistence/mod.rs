@@ -61,7 +61,7 @@ pub struct LoadedSession<S> {
 impl<S> LoadedSession<S> {
     /// Calls the log records as dispatched (`tool_started`). After a crash,
     /// unsettled calls not in this set never ran; see
-    /// `AgentSession::with_interrupted_conversation`.
+    /// [`AgentBuilder::resume`](crate::AgentBuilder::resume).
     pub fn started_calls(&self) -> std::collections::HashSet<language_model::ToolCallId> {
         self.updates
             .iter()

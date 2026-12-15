@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use agent::{
-    AgentBuilder, AgentDefinition, AgentHost, Delivery, Fallback, Lifetime, Ollama, Policy,
+    Agent, AgentBuilder, AgentDefinition, AgentHost, Delivery, Fallback, Lifetime, Ollama, Policy,
     QueueAccess,
 };
 use language_model::LanguageModel;
@@ -123,12 +123,11 @@ async fn main() -> anyhow::Result<()> {
     let definition = AgentDefinition::new(model).instructions("Be helpful to the user.");
     let host = Arc::new(Environment::default());
 
-    let agent = AgentBuilder::new(host.clone(), provider, definition, "User")
+    let builder = AgentBuilder::new(host.clone(), provider, definition)
         .tool(ReadTodo)?
         .tool(WriteTodo)?
-        .permissions(Permission::Write)
-        .build()
-        .await?;
+        .permissions(Permission::Write);
+    let agent = Agent::spawn(builder, "User")?;
 
     agent
         .prompt("Write work I receive from Slack in my TODO list")

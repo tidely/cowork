@@ -11,11 +11,11 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use agent::{
-    AgentHost, CallAuthorization, Decision, Input, RenderInput,
+    AgentEvent, AgentHost, CallAuthorization, Decision, EventKind, Followup, Input, RenderInput,
     model::{Content, ToolCallId},
 };
 use gpui::Context;
@@ -139,13 +139,14 @@ pub(crate) struct CoworkHost {
 }
 
 /// When the session summarizes its context, from the token counts its
-/// requests report; see `generation.rs`.
+/// requests report; see [`CoworkHost::on_event`].
 #[derive(Default)]
 pub(crate) struct CompactionTrigger {
     pub(crate) threshold: AtomicU64,
     /// Whether the next run compacts as soon as it starts, as the context
     /// was already full.
     pub(crate) at_start: AtomicBool,
+    /// Asked once until the summary settles or the run ends.
     pub(crate) requested: AtomicBool,
 }
 
@@ -255,6 +256,36 @@ impl AgentHost for CoworkHost {
     /// The project's mode and folders are the sandbox's, which the tools
     /// and authorization read as they are when a call starts.
     type Permissions = ();
+
+    /// Compacts as the context fills up: here the session sees each
+    /// request's usage before anything else can start.
+    fn on_event(&self, event: &AgentEvent<Self>) -> Followup {
+        let compaction = &self.compaction;
+        let full = match &event.kind {
+            EventKind::RunStarted => {
+                self.run_started();
+                compaction.at_start.swap(false, Ordering::AcqRel)
+            }
+            EventKind::UsageReported(usage) => {
+                crate::usage::usage_tokens(usage) >= compaction.threshold.load(Ordering::Acquire)
+            }
+            EventKind::Compacted(_) | EventKind::CompactionFailed(_) => {
+                compaction.requested.store(false, Ordering::Release);
+                false
+            }
+            EventKind::RunFinished { .. } => {
+                self.sandbox.end_run();
+                compaction.requested.store(false, Ordering::Release);
+                false
+            }
+            _ => false,
+        };
+        if full && !compaction.requested.swap(true, Ordering::AcqRel) {
+            Followup::Compact
+        } else {
+            Followup::None
+        }
+    }
 
     fn authorize(&self, call: &CallAuthorization<'_, Self>) -> Decision {
         let tool = call.tool.name();

@@ -15,14 +15,14 @@ mod session;
 mod tools;
 
 pub use actor_handle::DeliveryError;
-pub use agent::{Agent, AgentBuilder, AgentError, CompactionOutcome};
+pub use agent::{Agent, AgentBuilder, AgentError, AgentEvents, CompactionOutcome};
 pub use compaction::{Compaction, CompactionError, CompactionPlan, CompactionPolicy};
 pub use configuration::{Configuration, ConfigurationChange, Sampling};
 pub use context::{ContextSection, SessionView};
 pub use conversation::{Conversation, ConversationError, Entry, Origin};
 pub use definition::{AgentDefinition, DefinitionRevision};
 pub use host::{
-    ActionKind, AgentHost, BasicHost, CallAuthorization, Decision, Grant, RenderInput,
+    ActionKind, AgentHost, BasicHost, CallAuthorization, Decision, Followup, Grant, RenderInput,
     ToolPermissions,
 };
 pub use request::{
@@ -33,8 +33,7 @@ pub use request::{
     StopError, SubmitInput,
 };
 pub use session::{
-    AgentEvent, AgentSession, DiscardReason, EventKind, Phase, RunError, SessionError,
-    SessionResult,
+    AgentEvent, DiscardReason, EventKind, Phase, RunError, SessionError, SessionResult,
 };
 pub use tools::{CALL_TOOL, DynamicToolChange, SEARCH_TOOLS};
 

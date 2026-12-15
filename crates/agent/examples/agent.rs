@@ -10,14 +10,16 @@ use std::sync::Arc;
 
 use agent::tool::{Tool, ToolCall, ToolCapabilities, ToolDescriptor, ToolError};
 use agent::{
-    Agent, AgentBuilder, AgentDefinition, AgentHost, ApprovalDecision, CallAuthorization,
-    ConfigurationChange, Configure, Decision, DynamicToolChange, DynamicTools, Entry, EventKind,
-    Origin, ResolveApproval, Sourced,
+    AgentBuilder, AgentDefinition, AgentHost, ApprovalDecision, CallAuthorization,
+    ConfigurationChange, Configure, Decision, Delivery, DynamicToolChange, DynamicTools, Entry,
+    EventKind, Fallback, Lifetime, Origin, Policy, QueueAccess, ResolveApproval, SessionHandle,
+    Shutdown, Sourced,
 };
 use agent::{
     Ollama,
     model::{LanguageModel, Thinking, ToolArguments},
 };
+use futures::StreamExt as _;
 use parking_lot::Mutex;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -183,9 +185,17 @@ impl Tool for WordCount {
     }
 }
 
-async fn ask(agent: &Agent<Desk>, prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn ask(agent: &SessionHandle<Desk>, prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n> {prompt}");
-    println!("{}", agent.prompt(prompt).await?.text().trim());
+    let policy = Policy {
+        access: QueueAccess::Protected,
+        fallback: Fallback::Queue,
+        lifetime: Lifetime::Retain,
+    };
+    let reply = agent
+        .run("user".into(), prompt.into(), Delivery::Queue, policy)
+        .await?;
+    println!("{}", reply.text().trim());
     Ok(())
 }
 
@@ -201,21 +211,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              Use tools exactly as the user asks, and keep replies short.",
         )
         .thinking(Thinking::Disabled);
-    let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let provider = Arc::new(Ollama::new("http://localhost:11434")?);
-    let agent = AgentBuilder::new(desk, provider, definition, "user".to_owned())
+    let (agent, mut events) = AgentBuilder::new(desk, provider, definition)
         .tool(ReadNotes)?
         .tool(WriteNote)?
-        .on_event(move |event| {
-            let _ = events.send(event);
-        })
-        .build()
-        .await?;
+        .spawn()?;
 
     // Show progress and answer approvals, as an application's UI would.
-    let handle = agent.handle();
+    let handle = agent.clone();
     let ui = tokio::spawn(async move {
-        while let Some(event) = receiver.recv().await {
+        while let Some(event) = events.next().await {
             match event.kind {
                 EventKind::ToolStarted { call, tool } => {
                     let arguments = match &call.arguments {
@@ -263,7 +268,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configuration doesn't change the prompt prefix; the model hears about
     // the new policy in a context note before its next request.
     agent
-        .handle()
         .request(Sourced {
             source: "user".into(),
             action: Configure {
@@ -279,7 +283,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // A dynamic tool never changes the request's tools.
     agent
-        .handle()
         .request(Sourced {
             source: "user".into(),
             action: DynamicTools {
@@ -295,7 +298,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!("\nNotebook: {:?}", notebook.notes.lock());
-    agent.close().await?;
+    // The event stream ends once the session has stopped.
+    agent.post(Sourced {
+        source: "user".into(),
+        action: Shutdown,
+    })?;
     ui.await?;
     Ok(())
 }

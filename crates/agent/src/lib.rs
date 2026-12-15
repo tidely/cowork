@@ -5,7 +5,8 @@
 //! [`model::LanguageModel`] describes a model; a provider such as [`Ollama`]
 //! owns the connection that lists models and streams requests for one. An
 //! [`AgentDefinition`] says what the prompt is made of, and an
-//! [`AgentSession`] (or the managed [`Agent`]) runs one conversation on it.
+//! [`AgentBuilder`] starts a session (or the managed [`Agent`]) that runs one
+//! conversation on it.
 //! [`reqwest`] is re-exported for configuring a custom HTTP client.
 //!
 //! ```no_run
@@ -14,7 +15,7 @@
 //! # async fn example(model: String) -> Result<(), Box<dyn std::error::Error>> {
 //! let provider = Ollama::new("http://localhost:11434")?;
 //! let definition = AgentDefinition::new(LanguageModel::new(model)).instructions("Be brief.");
-//! let agent = Agent::builder(provider, definition).build().await?;
+//! let agent = Agent::builder(provider, definition).build()?;
 //! println!("{}", agent.prompt("Hello").await?.text());
 //! agent.close().await?;
 //! # Ok(())

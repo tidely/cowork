@@ -13,20 +13,20 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
 use agent::{
-    AgentDefinition, AgentEvent, AgentSession, ApprovalDecision, Compact, Configuration,
+    AgentBuilder, AgentDefinition, AgentEvent, AgentEvents, ApprovalDecision, Configuration,
     ContextSection, Delivery, DiscardReason, EventKind, Fallback, InputId, Lifetime, Policy,
     QueueAccess, RemoveInput, ReplaceDefinition, ResolveApproval, Resume, RunId, SessionHandle,
     SessionView, Shutdown, Sourced, Stop, SubmitInput,
     model::{ContentDelta, LanguageModel, LanguageModelProvider, ToolCallId},
     tool::ToolRegistry,
 };
-use futures::{StreamExt as _, channel::mpsc};
+use futures::StreamExt as _;
 use gpui::{App, Context, Entity};
 use sandbox::{
     EditFile, ListDirectory, ReadFile, ReadPdf, RequestPermissions, RunCommand, ViewImage,
@@ -181,8 +181,6 @@ fn submit_input(
 }
 
 pub(crate) struct ThreadAgent {
-    /// Tells this session's events apart from a later session's.
-    id: u64,
     handle: SessionHandle<CoworkHost>,
     host: Arc<CoworkHost>,
     model: (ModelRef, ModelInfo),
@@ -191,6 +189,8 @@ pub(crate) struct ThreadAgent {
     connection: Arc<dyn LanguageModelProvider>,
 }
 
+/// Retiring an agent shuts its session down, which stops its run; the run's
+/// last events still reach Cowork, so a generation still being stopped ends.
 impl Drop for ThreadAgent {
     fn drop(&mut self) {
         _ = self.handle.post(sourced(RunSource::Host, Shutdown));
@@ -198,18 +198,16 @@ impl Drop for ThreadAgent {
 }
 
 /// Starts the session of a thread whose conversation so far is
-/// `conversation`, on the Tokio runtime. The callback also asks for compaction
-/// as the context fills up, as it sees each request's usage before anything
-/// else can start.
+/// `conversation`, on the Tokio runtime. Compaction is the host's; see
+/// [`CoworkHost::on_event`](agent::AgentHost::on_event).
 fn start_session(
     host: Arc<CoworkHost>,
     provider: Arc<dyn LanguageModelProvider>,
     model: &ModelRef,
     info: &ModelInfo,
     conversation: agent::Conversation<RunSource>,
-    events: mpsc::UnboundedSender<AgentEvent<CoworkHost>>,
     tokio: &tokio::runtime::Handle,
-) -> anyhow::Result<SessionHandle<CoworkHost>> {
+) -> anyhow::Result<(SessionHandle<CoworkHost>, AgentEvents<CoworkHost>)> {
     let configuration = Configuration {
         // Ollama has no default output cap, and a reply cut short could not
         // run its calls. Providers that need a cap get it in the
@@ -221,55 +219,13 @@ fn start_session(
         max_steps: NonZeroUsize::MAX,
         ..Configuration::default()
     };
-    let (session, handle) = AgentSession::new(
-        host.clone(),
-        provider,
-        definition(model, info),
-        configuration,
-        registry(),
-    )?;
-    let session = session
+    Ok(AgentBuilder::new(host, provider, definition(model, info))
+        .tools(registry())
+        .configuration(configuration)
         .without_dynamic_tools()
-        .with_section(EnvironmentSection)
-        .with_conversation(conversation, 0)?;
-    let requests = handle.clone();
-    // Scoped to the run asking, so a request the session reads only after
-    // that run ended is refused instead of compacting outside any run.
-    let request_compaction = move |host: &CoworkHost, run: RunId| {
-        if !host.compaction.requested.swap(true, Ordering::AcqRel) {
-            _ = requests.post(sourced(RunSource::Host, Compact { run: Some(run) }));
-        }
-    };
-    tokio.spawn(session.run(move |event| {
-        let compaction = &host.compaction;
-        match &event.kind {
-            EventKind::RunStarted => {
-                host.run_started();
-                if compaction.at_start.swap(false, Ordering::AcqRel)
-                    && let Some(run) = event.run
-                {
-                    request_compaction(&host, run);
-                }
-            }
-            EventKind::UsageReported(usage)
-                if usage_tokens(usage) >= compaction.threshold.load(Ordering::Acquire) =>
-            {
-                if let Some(run) = event.run {
-                    request_compaction(&host, run);
-                }
-            }
-            EventKind::Compacted(_) | EventKind::CompactionFailed(_) => {
-                compaction.requested.store(false, Ordering::Release);
-            }
-            EventKind::RunFinished { .. } => {
-                host.sandbox().end_run();
-                compaction.requested.store(false, Ordering::Release);
-            }
-            _ => {}
-        }
-        _ = events.unbounded_send(event);
-    }));
-    Ok(handle)
+        .section(EnvironmentSection)
+        .conversation(conversation, 0)
+        .spawn_on(tokio)?)
 }
 
 pub(crate) struct RunTotals {
@@ -614,30 +570,27 @@ impl Cowork {
             )),
             self.web_access.clone(),
         ));
-        let (events, mut received) = mpsc::unbounded();
-        let handle = start_session(
+        let (handle, mut events) = start_session(
             host.clone(),
             connection.clone(),
             &key.0,
             &key.1,
             state.transcript.conversation().clone(),
-            events,
             &self.tokio_handle,
         )?;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         self.agents.insert(
             thread_id,
             ThreadAgent {
-                id,
                 handle: handle.clone(),
                 host: host.clone(),
                 model: key,
                 connection,
             },
         );
+        // Detached, not owned by the agent: a retired session's last events
+        // must still arrive.
         cx.spawn(async move |this, cx| {
-            while let Some(event) = received.next().await {
+            while let Some(event) = events.next().await {
                 if this
                     .update(cx, |this, cx| this.agent_event(thread_id, event, cx))
                     .is_err()
@@ -645,7 +598,7 @@ impl Cowork {
                     return;
                 }
             }
-            _ = this.update(cx, |this, cx| this.agent_session_ended(thread_id, id, cx));
+            _ = this.update(cx, |this, cx| this.agent_session_ended(thread_id, cx));
         })
         .detach();
         Ok((handle, host))
@@ -655,11 +608,12 @@ impl Cowork {
         self.agents.remove(&thread_id);
     }
 
-    /// Session `id` of `thread_id` has ended: a run it never finished
-    /// failed, and the thread's next run starts a new session.
-    fn agent_session_ended(&mut self, thread_id: Uuid, id: u64, cx: &mut Context<Self>) {
+    /// A session of `thread_id` has ended: a run it never finished failed,
+    /// and the thread's next run starts a new session.
+    fn agent_session_ended(&mut self, thread_id: Uuid, cx: &mut Context<Self>) {
+        // Only the ended session's handle is closed, never a newer one's.
         if let Entry::Occupied(agent) = self.agents.entry(thread_id)
-            && agent.get().id == id
+            && agent.get().handle.is_closed()
         {
             agent.remove();
         }
@@ -1182,14 +1136,12 @@ mod tests {
             image_input: None,
             reasoning: Reasoning::Effort("medium".into()),
         };
-        let (events, mut received) = mpsc::unbounded();
-        let handle = start_session(
+        let (handle, mut received) = start_session(
             host.clone(),
             provider.clone(),
             &model,
             &info,
             agent::Conversation::default(),
-            events,
             &tokio::runtime::Handle::current(),
         )
         .unwrap();
@@ -1372,14 +1324,12 @@ mod tests {
             )),
             Default::default(),
         ));
-        let (events, mut received) = mpsc::unbounded();
-        let handle = start_session(
+        let (handle, mut received) = start_session(
             host,
             crate::providers::connect(ModelProvider::Ollama, None).unwrap(),
             &model,
             &info,
             agent::Conversation::default(),
-            events,
             &tokio::runtime::Handle::current(),
         )
         .unwrap();

@@ -3,7 +3,7 @@
 The agent stack in one crate, which the Cowork app builds on. It re-exports:
 
 - the session runtime ([agent-runtime](../agent-runtime/README.md)) at the root:
-  `AgentDefinition`, `AgentSession`, `AgentHost`, the managed `Agent`;
+  `AgentDefinition`, `AgentBuilder`, `AgentHost`, the managed `Agent`;
 - the provider-neutral model contract ([language-model](../language-model/README.md))
   as `agent::model`;
 - typed tools ([tool-runtime](../tool-runtime/README.md)) as `agent::tool`;

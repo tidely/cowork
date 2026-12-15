@@ -7,7 +7,7 @@ use agent_input::Input;
 use language_model::Content;
 use tool_runtime::ToolDescriptor;
 
-use crate::tools::BUILTIN_TOOLS;
+use crate::{AgentEvent, tools::BUILTIN_TOOLS};
 
 /// Which command a source is asking to perform. `admit` sees this and the
 /// source, not the command payload.
@@ -80,6 +80,15 @@ pub enum Decision {
     Ask,
 }
 
+/// What the host asks of the session after seeing an event; see
+/// [`AgentHost::on_event`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Followup {
+    #[default]
+    None,
+    Compact,
+}
+
 /// The application's types and policy for a session.
 ///
 /// The session never checks authority itself: [`AgentHost::admit`] sees every
@@ -111,6 +120,16 @@ pub trait AgentHost: Send + Sync + Sized + 'static {
     /// later step, so state the next tool calls rely on (such as the names
     /// the inputs introduced) is in place without racing the event stream.
     fn inputs_committed(&self, _inputs: &[Input<Self::Source, Self::Input>]) {}
+
+    /// Sees each event on the session owner as it is emitted, before anyone
+    /// receives it and before the session does anything else, for state that
+    /// must not race the event stream (such as forgetting a run's grants as
+    /// the next one starts). [`Followup::Compact`] during a run summarizes the
+    /// context before the run's next request, as `Compact { run }` would;
+    /// unlike a request sent through a handle, it cannot arrive late.
+    fn on_event(&self, _event: &AgentEvent<Self>) -> Followup {
+        Followup::None
+    }
 
     /// The tool policy as the model should read it, so it can avoid calls it
     /// knows would ask or be refused. `None` says nothing.

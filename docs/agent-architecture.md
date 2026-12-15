@@ -172,7 +172,11 @@ The input payload is an application type, not a prerendered `Message`.
 Notifications, webhooks, scheduled prompts, and subagent messages keep their
 typed data until the session commits them, then render as user content, so a
 source can't make its text privileged. `inputs_committed` lets the host update
-state that later tool calls rely on without racing the event stream.
+state that later tool calls rely on without racing the event stream, and
+`on_event` sees every event on the session owner before anyone receives it, so
+the host can react before the next step (forget a run's grants, ask to compact)
+without holding a handle. A handle held by something the session owns would keep
+the session from ever stopping on its own.
 
 The host checks authority in `admit`, using the source and which action, before
 the session acts. For example, only the thread's host may resolve an approval,
@@ -328,10 +332,19 @@ The rules that keep this cache-friendly:
 
 ## The Cowork app
 
-The host of a thread runs one `AgentSession` for it, created with the thread's
-first run and kept for its later ones, so what the model was told (such as the
+The host of a thread runs one session for it, created with the thread's first
+run and kept for its later ones, so what the model was told (such as the
 environment note) carries over between runs. Only the host runs the agent;
 collaborators see what the session commits.
+
+The session runs on Tokio, since nearly all its work is network and process I/O;
+the GPUI side never reads it. `Cowork.agents` (one `ThreadAgent` per loaded
+thread, in `generation.rs`) holds its handle, host, and current model, and an
+active generation keeps a handle copy for the run it started. A detached GPUI
+task folds the session's event stream into the `Thread` entity, whose transcript
+is what renders. That task is not owned by the `ThreadAgent`: retiring an agent
+(archiving, deleting, or unloading the chat) shuts its session down, and the
+stopped run's last events must still arrive to end the generation.
 
 Before any model content arrives, the timeline shows “Working on it…”.
 “Thinking…” is reserved for streamed reasoning; answer text and tool calls
@@ -352,7 +365,7 @@ older saved runs without a recorded content start retain their full duration.
 | Definition | The selected model, the system prompt, and the thinking and options the model's provider takes (`ModelProvider::request_parameters` in `providers.rs`: Ollama's `num_ctx`, Anthropic's `max_tokens` and thinking style, OpenAI's `reasoning_effort`). A change of provider or API key hands the session a new connection with the definition. A model change replaces it before the next run |
 | Context sections | `environment`: the project's folders and mode and the scratch folder, sent whenever they changed |
 | Inputs | Cowork keeps its own queue of pending submissions, which collaborators see and cancel, and hands the session one input at a time when no run is going; steering submissions go to the session as `Delivery::Steer` |
-| Compaction | Requested when a request reports the context past the user's threshold, or when a run starts on a full context |
+| Compaction | Requested by `CoworkHost::on_event` when a request reports the context past the user's threshold, or when a run starts on a full context |
 | Events | The host projects each run's events onto `RunEvent`s (previews, committed entries, usage, compactions), which every participant folds into a replica of the conversation; see [collaboration.md](collaboration.md) |
 | Saved chats | SQLite ([sqlite-storage.md](sqlite-storage.md)). Cowork does not use `agent-runtime`'s JSONL log; it reuses only the `persistence::record` types (`StoredEntry`, `StoredCompaction`) as the stored and wire form of entries |
 

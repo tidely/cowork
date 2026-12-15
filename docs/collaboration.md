@@ -358,7 +358,7 @@ knowing them by one name and nothing already sent changes.
 
 #### Transcript and agent output
 
-The host keeps one `AgentSession` per thread and a **transcript** of its runs: an
+The host keeps one agent session per thread and a **transcript** of its runs: an
 append-only vector of entries (inputs, context notes, replies, tool results)
 plus a ledger of accepted compactions. Between compactions each request extends
 the previous one exactly, keeping the provider's prompt cache valid. A stopped or

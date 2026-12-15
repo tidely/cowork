@@ -11,7 +11,7 @@ fn agent_builder() -> (
 ) {
     let (provider, requests) = test_provider();
     let definition = AgentDefinition::new(LanguageModel::new("scripted")).instructions("Use echo.");
-    let builder = AgentBuilder::new(Arc::new(BasicHost), provider, definition, "user".into())
+    let builder = AgentBuilder::new(Arc::new(BasicHost), provider, definition)
         .tool(Echo)
         .unwrap();
     (builder, requests)
@@ -42,7 +42,7 @@ async fn tools_run_only_when_permitted_and_the_model_is_told_which() {
         } else {
             builder
         };
-        let agent = builder.build().await.unwrap();
+        let agent = builder.build().unwrap();
         let model = async move {
             let first = recv(&mut requests).await;
             let Content::Text { text: note } = &first.request.messages[0].content[0] else {
@@ -73,7 +73,7 @@ async fn tools_run_only_when_permitted_and_the_model_is_told_which() {
 #[tokio::test]
 async fn concurrent_prompts_each_receive_their_own_reply() {
     let (builder, mut requests) = agent_builder();
-    let agent = builder.build().await.unwrap();
+    let agent = builder.build().unwrap();
     let model = async move {
         respond(recv(&mut requests).await, text("first reply"));
         respond(recv(&mut requests).await, text("second reply"));
@@ -91,7 +91,7 @@ async fn concurrent_prompts_each_receive_their_own_reply() {
 #[tokio::test]
 async fn stopped_prompts_pause_the_queue_until_resumed() {
     let (builder, mut requests) = agent_builder();
-    let agent = builder.build().await.unwrap();
+    let agent = builder.build().unwrap();
     {
         let prompt = agent.prompt("work");
         futures::pin_mut!(prompt);
@@ -135,7 +135,7 @@ async fn stopped_prompts_pause_the_queue_until_resumed() {
 #[tokio::test]
 async fn compaction_distinguishes_unchanged_from_operational_failure() {
     let (builder, mut requests) = agent_builder();
-    let agent = builder.build().await.unwrap();
+    let agent = builder.build().unwrap();
     assert!(matches!(
         agent.compact().await.unwrap(),
         CompactionOutcome::Unchanged(CompactionError::NothingToCompact)
@@ -156,36 +156,53 @@ async fn compaction_distinguishes_unchanged_from_operational_failure() {
     agent.close().await.unwrap();
 }
 
+/// Records every event until the session stops, as a program keeping a log
+/// does with the stream.
+async fn record_until_stopped(
+    log: crate::persistence::JsonlLog,
+    mut events: AgentEvents<BasicHost>,
+) -> SessionResult<BasicHost> {
+    while let Some(event) = events.next().await {
+        log.record(&event).unwrap();
+    }
+    log.finish().await.unwrap();
+    events.finish().await.unwrap()
+}
+
 #[tokio::test]
-async fn storage_refuses_overwrite_and_resumes_with_provenance() {
+async fn a_logged_session_resumes_with_provenance() {
     let directory = Directory::new();
-    let (builder, mut requests) = agent_builder();
-    let observed = Arc::new(Mutex::new(0));
-    let finished = observed.clone();
-    let agent = builder
-        .create_at(&directory.0)
-        .on_event(move |event| {
-            if matches!(event.kind, EventKind::RunFinished { .. }) {
-                *finished.lock() += 1;
-            }
-        })
-        .build()
+    let log = crate::persistence::JsonlLog::create(&directory.0, &Conversation::<String>::new(), 0)
         .await
         .unwrap();
-    prompt_and_answer(&agent, &mut requests, "first", "saved answer").await;
-    agent.close().await.unwrap();
-    assert_eq!(*observed.lock(), 1);
-    let path = directory.0.join("updates.jsonl");
-    let before = tokio::fs::read(&path).await.unwrap();
-    let (builder, _) = agent_builder();
-    assert!(matches!(
-        builder.create_at(&directory.0).build().await,
-        Err(AgentError::Log(_))
-    ));
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
-
     let (builder, mut requests) = agent_builder();
-    let agent = builder.open_or_create(&directory.0).build().await.unwrap();
+    let (handle, events) = builder.spawn().unwrap();
+    let recorder = tokio::spawn(record_until_stopped(log, events));
+    let model = async {
+        respond(recv(&mut requests).await, text("saved answer"));
+    };
+    let (reply, ()) = tokio::time::timeout(WAIT, async {
+        futures::join!(
+            handle.run("user".into(), "first".into(), Delivery::Queue, policy()),
+            model
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.unwrap().text(), "saved answer");
+    drop(handle);
+    let first = recorder.await.unwrap();
+
+    let (_log, loaded) = crate::persistence::JsonlLog::open::<String>(&directory.0)
+        .await
+        .unwrap();
+    assert_eq!(loaded.conversation.entries(), first.conversation.entries());
+    assert!(matches!(
+        &loaded.conversation.entries()[1].origin,
+        Origin::Input { source, .. } if source == "user"
+    ));
+    let (builder, mut requests) = agent_builder();
+    let agent = builder.resume(loaded).build().unwrap();
     let model = async move {
         let request = recv(&mut requests).await;
         assert_eq!(
@@ -200,15 +217,7 @@ async fn storage_refuses_overwrite_and_resumes_with_provenance() {
     .await
     .unwrap();
     assert_eq!(reply.unwrap().text(), "resumed answer");
-    let result = agent.close().await.unwrap();
-    let loaded = crate::persistence::load::<String>(&directory.0)
-        .await
-        .unwrap();
-    assert_eq!(loaded.conversation.entries(), result.conversation.entries());
-    assert!(matches!(
-        &loaded.conversation.entries()[1].origin,
-        Origin::Input { source, .. } if source == "user"
-    ));
+    agent.close().await.unwrap();
 }
 
 /// After a crash, a call the log never saw start (waiting for approval, or
@@ -259,13 +268,26 @@ async fn resuming_after_a_crash_settles_only_calls_that_never_started() {
         }
         log.finish().await.unwrap();
 
+        let (log, loaded) = crate::persistence::JsonlLog::open::<String>(&directory.0)
+            .await
+            .unwrap();
+        log.finish().await.unwrap();
         let (builder, mut requests) = agent_builder();
-        let built = builder.resume_from(&directory.0).build().await;
+        let built = builder.resume(loaded).build();
         if started {
-            assert!(matches!(built, Err(AgentError::Session(_))));
+            assert!(built.is_err());
             continue;
         }
-        let agent = built.unwrap();
+        let mut agent = built.unwrap();
+        // The settled result is reported like any other entry, first.
+        let first = tokio::time::timeout(WAIT, agent.events().next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first.kind,
+            EventKind::MessageCommitted { index: 2, .. }
+        ));
         let model = async move {
             let request = recv(&mut requests).await;
             assert_eq!(error_kind(&request.request.messages[2]), "cancelled");
@@ -276,24 +298,6 @@ async fn resuming_after_a_crash_settles_only_calls_that_never_started() {
                 .await
                 .unwrap();
         assert_eq!(reply.unwrap().text(), "ok");
-        let result = agent.close().await.unwrap();
-        // The settled result was logged like any other entry.
-        let loaded = crate::persistence::load::<String>(&directory.0)
-            .await
-            .unwrap();
-        assert_eq!(loaded.conversation.entries(), result.conversation.entries());
+        agent.close().await.unwrap();
     }
-}
-
-#[tokio::test]
-async fn close_reports_background_write_failure_without_blocking_agent_work() {
-    let directory = Directory::new();
-    let (builder, mut requests) = agent_builder();
-    let agent = builder.create_at(&directory.0).build().await.unwrap();
-    let path = directory.0.join("chat_history.jsonl");
-    tokio::fs::remove_file(&path).await.unwrap();
-    tokio::fs::create_dir(&path).await.unwrap();
-    let reply = prompt_and_answer(&agent, &mut requests, "work", "still ran").await;
-    assert_eq!(reply.text(), "still ran");
-    assert!(matches!(agent.close().await, Err(AgentError::Log(_))));
 }

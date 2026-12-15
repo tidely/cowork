@@ -5,14 +5,14 @@ use language_model::{JsonObject, LanguageModel, Thinking};
 /// Plain data, shareable by many conversations; it holds no connection.
 ///
 /// Tools are not part of it: a session's tools are the ones registered when it
-/// is built and stay fixed for its whole life; see [`AgentSession::new`].
+/// is built and stay fixed for its whole life; see [`AgentBuilder::tool`].
 /// Definitions have no compatibility guarantees yet.
 ///
 /// A definition is never patched: `ReplaceDefinition` swaps it whole, which
 /// starts a new [`DefinitionRevision`]. Everything that doesn't change the
 /// prompt is [`Configuration`](crate::Configuration).
 ///
-/// [`AgentSession::new`]: crate::AgentSession::new
+/// [`AgentBuilder::tool`]: crate::AgentBuilder::tool
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentDefinition {
     pub model: LanguageModel,

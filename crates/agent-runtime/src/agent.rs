@@ -1,20 +1,24 @@
-use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use agent_input::{Delivery, Fallback, Lifetime, Policy, QueueAccess};
-use parking_lot::Mutex;
-use std::collections::HashSet;
-
-use futures::future::BoxFuture;
+use futures::{
+    Stream,
+    channel::{mpsc, oneshot},
+};
 use language_model::{LanguageModelProvider, ToolCallId};
-use tool_runtime::{Tool, ToolError};
+use tool_runtime::{Tool, ToolError, ToolRegistry};
 
 use crate::{
-    AdmissionError, AgentDefinition, AgentEvent, AgentHost, AgentSession, BasicHost, Compact,
-    Compaction, CompactionError, CompactionPolicy, Configuration, ContextSection, Conversation,
-    DeliveryError, PromptError, Reply, Sampling, SessionError, SessionHandle, SessionResult,
-    Shutdown, Sourced,
-    persistence::{JsonlLog, LogError, StoredSource, record::StoredEvent},
-    tools::HostRegistry,
+    AdmissionError, AgentDefinition, AgentEvent, AgentHost, BasicHost, Compact, Compaction,
+    CompactionError, CompactionPolicy, Configuration, ContextSection, Conversation, DeliveryError,
+    PromptError, Reply, Sampling, SessionError, SessionHandle, SessionResult, Shutdown, Sourced,
+    context::ErasedSection, persistence::LoadedSession, session::AgentSession, tools::HostRegistry,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -31,10 +35,8 @@ pub enum AgentError {
     Compact(#[from] CompactionError),
     #[error(transparent)]
     Tool(#[from] ToolError),
-    #[error(transparent)]
-    Log(#[from] LogError),
-    #[error("session driver failed: {0}")]
-    Driver(String),
+    #[error("the session driver stopped before returning")]
+    Driver,
 }
 
 /// A short conversation or an unhelpful summary is an unchanged view, not a
@@ -45,18 +47,21 @@ pub enum CompactionOutcome {
     Unchanged(CompactionError),
 }
 
-type Observer<H> = Box<dyn FnMut(AgentEvent<H>) + Send>;
-/// Adds a context section once the session exists.
-type SectionInstaller<H> = Box<dyn FnOnce(AgentSession<H>) -> AgentSession<H> + Send>;
-type Encoder<H> = fn(&AgentEvent<H>) -> Result<StoredEvent, LogError>;
-type Restored<S> = Option<(Conversation<S>, u64, HashSet<ToolCallId>)>;
-/// Opens the log for a fresh (empty) or resumed session.
-type Opener<S> =
-    Box<dyn FnOnce() -> BoxFuture<'static, Result<(JsonlLog, Restored<S>), LogError>> + Send>;
+enum Restore<S> {
+    Settled {
+        conversation: Conversation<S>,
+        next_sequence: u64,
+    },
+    Interrupted {
+        conversation: Conversation<S>,
+        next_sequence: u64,
+        started: HashSet<ToolCallId>,
+    },
+}
 
-/// Builds a managed [`Agent`]: a session, its driver task, and optional
-/// storage. Defaults: tools are refused unless permitted, 16 steps per run,
-/// 4096 output tokens per request, manual compaction only.
+/// Builds a session and starts it with [`spawn`](Self::spawn). Defaults:
+/// tools are refused unless permitted, 16 steps per run, 4096 output tokens
+/// per request, manual compaction only, dynamic tools offered.
 pub struct AgentBuilder<H: AgentHost> {
     host: Arc<H>,
     provider: Arc<dyn LanguageModelProvider>,
@@ -64,35 +69,15 @@ pub struct AgentBuilder<H: AgentHost> {
     configuration: Configuration<H::Permissions>,
     registry: HostRegistry<H>,
     dynamic_tools: bool,
-    sections: Vec<SectionInstaller<H>>,
-    source: H::Source,
-    input_policy: Policy,
-    storage: Option<(Opener<H::Source>, Encoder<H>)>,
-    observer: Option<Observer<H>>,
-}
-
-impl Agent<BasicHost> {
-    /// A single-user agent: string prompts from source `"user"`.
-    pub fn builder(
-        provider: impl LanguageModelProvider + 'static,
-        definition: AgentDefinition,
-    ) -> AgentBuilder<BasicHost> {
-        AgentBuilder::new(
-            Arc::new(BasicHost),
-            Arc::new(provider),
-            definition,
-            "user".into(),
-        )
-    }
+    sections: Vec<Box<dyn ErasedSection<H>>>,
+    restore: Option<Restore<H::Source>>,
 }
 
 impl<H: AgentHost> AgentBuilder<H> {
-    /// `source` is the source of this agent's own prompts and requests.
     pub fn new(
         host: Arc<H>,
         provider: Arc<dyn LanguageModelProvider>,
         definition: AgentDefinition,
-        source: H::Source,
     ) -> Self
     where
         H::Permissions: Default,
@@ -105,19 +90,13 @@ impl<H: AgentHost> AgentBuilder<H> {
             registry: HostRegistry::<H>::default(),
             dynamic_tools: true,
             sections: Vec::new(),
-            source,
-            input_policy: Policy {
-                access: QueueAccess::Protected,
-                fallback: Fallback::Queue,
-                lifetime: Lifetime::Retain,
-            },
-            storage: None,
-            observer: None,
+            restore: None,
         }
     }
 
     /// Offers a tool in every request, in the order tools are added, for the
-    /// session's whole life. Tools that come and go are dynamic tools
+    /// session's whole life, so the prompt prefix stays cacheable. Tools that
+    /// come and go are dynamic tools
     /// ([`DynamicToolChange`](crate::DynamicToolChange)).
     pub fn tool<T>(mut self, tool: T) -> Result<Self, ToolError>
     where
@@ -127,6 +106,12 @@ impl<H: AgentHost> AgentBuilder<H> {
     {
         self.registry.register(tool)?;
         Ok(self)
+    }
+
+    /// Replaces the tools added so far with `registry`'s, in its order.
+    pub fn tools(mut self, registry: ToolRegistry<H, H::Access>) -> Self {
+        self.registry = registry;
+        self
     }
 
     /// Leaves out `search_tools` and `call_tool`: the session has only the
@@ -161,74 +146,76 @@ impl<H: AgentHost> AgentBuilder<H> {
         self
     }
 
-    /// The policy of inputs sent by [`Agent::prompt`].
-    pub fn input_policy(mut self, policy: Policy) -> Self {
-        self.input_policy = policy;
-        self
-    }
-
+    /// Adds a host context section, rendered after the built-in ones.
     pub fn section(mut self, section: impl ContextSection<H>) -> Self {
-        self.sections
-            .push(Box::new(move |session| session.with_section(section)));
+        self.sections.push(Box::new(section));
         self
     }
 
-    /// Starts a new log; refuses a directory that already has one.
-    pub fn create_at(mut self, directory: impl Into<PathBuf>) -> Self
-    where
-        H::Source: StoredSource,
-    {
-        let directory = directory.into();
-        self.storage = Some((
-            Box::new(move || Box::pin(create::<H::Source>(directory))),
-            StoredEvent::encode::<H>,
-        ));
+    /// Continues a saved conversation whose calls all have results; `spawn`
+    /// refuses one that doesn't. Event sequences continue at `next_sequence`.
+    pub fn conversation(
+        mut self,
+        conversation: Conversation<H::Source>,
+        next_sequence: u64,
+    ) -> Self {
+        self.restore = Some(Restore::Settled {
+            conversation,
+            next_sequence,
+        });
         self
     }
 
-    /// Continues a saved session; the log must exist.
-    pub fn resume_from(mut self, directory: impl Into<PathBuf>) -> Self
-    where
-        H::Source: StoredSource,
-    {
-        let directory = directory.into();
-        self.storage = Some((
-            Box::new(move || Box::pin(resume::<H::Source>(directory))),
-            StoredEvent::encode::<H>,
-        ));
+    /// Continues a session loaded from its log, which may have stopped
+    /// without settling its calls (a crash). A call that never started, as it
+    /// was waiting for approval or behind another call, is settled as not
+    /// run: authorization comes before dispatch, so it had no effect. `spawn`
+    /// refuses a call that may have started; it needs explicit recovery,
+    /// never re-execution.
+    pub fn resume(mut self, loaded: LoadedSession<H::Source>) -> Self {
+        let started = loaded.started_calls();
+        self.restore = Some(Restore::Interrupted {
+            conversation: loaded.conversation,
+            next_sequence: loaded.next_sequence,
+            started,
+        });
         self
     }
 
-    /// Continues a saved session if there is one, otherwise starts one.
-    pub fn open_or_create(mut self, directory: impl Into<PathBuf>) -> Self
-    where
-        H::Source: StoredSource,
-    {
-        let directory = directory.into();
-        self.storage = Some((
-            Box::new(move || {
-                Box::pin(async move {
-                    if tokio::fs::try_exists(directory.join("updates.jsonl")).await? {
-                        resume::<H::Source>(directory).await
-                    } else {
-                        create::<H::Source>(directory).await
-                    }
+    /// Starts the session on the current Tokio runtime; see
+    /// [`spawn_on`](Self::spawn_on).
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
+    pub fn spawn(self) -> Result<(SessionHandle<H>, AgentEvents<H>), SessionError> {
+        self.spawn_on(&tokio::runtime::Handle::current())
+    }
+
+    /// Validates everything, then starts the session's driver on `runtime`.
+    /// The handle sends it commands; the events say what it did, in order,
+    /// and end when it has stopped. Closing every handle drains accepted work
+    /// and stops it; so does `Shutdown`, after stopping the active run.
+    pub fn spawn_on(
+        self,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(SessionHandle<H>, AgentEvents<H>), SessionError> {
+        let (session, handle) = self.session()?;
+        let (sender, events) = mpsc::unbounded();
+        let (finished, result) = oneshot::channel();
+        runtime.spawn(async move {
+            let result = session
+                .run(move |event| {
+                    // Nobody listening is not the session's concern.
+                    let _ = sender.unbounded_send(event);
                 })
-            }),
-            StoredEvent::encode::<H>,
-        ));
-        self
+                .await;
+            let _ = finished.send(result);
+        });
+        Ok((handle, AgentEvents { events, result }))
     }
 
-    /// Observes every event, after storage. Runs on the driver; keep it cheap.
-    pub fn on_event(mut self, observer: impl FnMut(AgentEvent<H>) + Send + 'static) -> Self {
-        self.observer = Some(Box::new(observer));
-        self
-    }
-
-    /// Starts the session on the current Tokio runtime. Validation and log
-    /// setup complete before any model or tool request can run.
-    pub async fn build(self) -> Result<Agent<H>, AgentError> {
+    pub(crate) fn session(self) -> Result<(AgentSession<H>, SessionHandle<H>), SessionError> {
         let (mut session, handle) = AgentSession::new(
             self.host,
             self.provider,
@@ -239,86 +226,108 @@ impl<H: AgentHost> AgentBuilder<H> {
         if !self.dynamic_tools {
             session = session.without_dynamic_tools();
         }
-        for add in self.sections {
-            session = add(session);
-        }
-        let (log, encoder) = match self.storage {
-            Some((open, encoder)) => {
-                let (log, restored) = open().await?;
-                if let Some((conversation, next_sequence, started)) = restored {
-                    let resumed = session.with_interrupted_conversation(
-                        conversation,
-                        next_sequence,
-                        |call| started.contains(call),
-                    );
-                    session = match resumed {
-                        Ok(session) => session,
-                        Err(error) => {
-                            log.finish().await?;
-                            return Err(error.into());
-                        }
-                    };
-                }
-                (Some(log), Some(encoder))
-            }
-            None => (None, None),
+        session = session.with_sections(self.sections);
+        session = match self.restore {
+            None => session,
+            Some(Restore::Settled {
+                conversation,
+                next_sequence,
+            }) => session.with_conversation(conversation, next_sequence)?,
+            Some(Restore::Interrupted {
+                conversation,
+                next_sequence,
+                started,
+            }) => session.with_interrupted_conversation(conversation, next_sequence, |call| {
+                started.contains(call)
+            })?,
         };
-        let recorder = log.as_ref().map(JsonlLog::recorder);
-        let log_error = Arc::new(Mutex::new(None));
-        let write_error = log_error.clone();
-        let mut observer = self.observer;
-        let driver = tokio::spawn(session.run(move |event| {
-            if let (Some(recorder), Some(encoder)) = (&recorder, encoder)
-                && let Err(error) = encoder(&event).and_then(|event| recorder.record_encoded(event))
-            {
-                write_error.lock().get_or_insert(error);
-            }
-            if let Some(observer) = &mut observer {
-                observer(event);
-            }
-        }));
-        Ok(Agent {
-            handle,
-            driver: Some(driver),
-            log,
-            log_error,
-            source: self.source,
-            input_policy: self.input_policy,
-        })
+        Ok((session, handle))
     }
 }
 
-async fn create<S: StoredSource>(directory: PathBuf) -> Result<(JsonlLog, Restored<S>), LogError> {
-    Ok((
-        JsonlLog::create(&directory, &Conversation::<S>::new(), 0).await?,
-        None,
-    ))
+/// A session's events, in order. The stream ends once the session has
+/// stopped; unread events wait in an unbounded buffer, so read them, or drop
+/// the stream when they don't matter.
+pub struct AgentEvents<H: AgentHost> {
+    events: mpsc::UnboundedReceiver<AgentEvent<H>>,
+    result: oneshot::Receiver<SessionResult<H>>,
 }
 
-async fn resume<S: StoredSource>(directory: PathBuf) -> Result<(JsonlLog, Restored<S>), LogError> {
-    let (log, loaded) = JsonlLog::open::<S>(&directory).await?;
-    let started = loaded.started_calls();
-    Ok((
-        log,
-        Some((loaded.conversation, loaded.next_sequence, started)),
-    ))
+impl<H: AgentHost> AgentEvents<H> {
+    /// Waits for the session to stop, discarding unread events, and returns
+    /// what it ended with. Fails if its driver was dropped (its runtime shut
+    /// down) or panicked.
+    pub async fn finish(self) -> Result<SessionResult<H>, AgentError> {
+        drop(self.events);
+        self.result.await.map_err(|_| AgentError::Driver)
+    }
 }
 
-/// A managed session for sequential prompt call sites. The handle remains
-/// available for other sources, steering, approvals, and state changes.
-/// `close` joins the driver and the log writer; dropping only requests shutdown.
+impl<H: AgentHost> Stream for AgentEvents<H> {
+    type Item = AgentEvent<H>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.events).poll_next(cx)
+    }
+}
+
+impl Agent<BasicHost> {
+    /// A single-user agent: string prompts from source `"user"`.
+    pub fn builder(
+        provider: impl LanguageModelProvider + 'static,
+        definition: AgentDefinition,
+    ) -> AgentBuilder<BasicHost> {
+        AgentBuilder::new(Arc::new(BasicHost), Arc::new(provider), definition)
+    }
+}
+
+impl AgentBuilder<BasicHost> {
+    /// Starts an [`Agent`] whose prompts come from `"user"`.
+    pub fn build(self) -> Result<Agent, SessionError> {
+        Agent::spawn(self, "user".into())
+    }
+}
+
+/// A session for programs that prompt from one source in sequence. The handle
+/// remains available for other sources, steering, approvals, and state
+/// changes. Dropping it requests shutdown; `close` waits for it.
 pub struct Agent<H: AgentHost = BasicHost> {
     handle: SessionHandle<H>,
-    driver: Option<tokio::task::JoinHandle<SessionResult<H>>>,
-    log: Option<JsonlLog>,
-    log_error: Arc<Mutex<Option<LogError>>>,
+    events: Option<AgentEvents<H>>,
     source: H::Source,
     input_policy: Policy,
 }
 
 impl<H: AgentHost> Agent<H> {
+    /// Starts `builder`'s session on the current Tokio runtime. `source` is
+    /// the source of this agent's own prompts and requests.
+    pub fn spawn(builder: AgentBuilder<H>, source: H::Source) -> Result<Self, SessionError> {
+        let (handle, events) = builder.spawn()?;
+        Ok(Self {
+            handle,
+            events: Some(events),
+            source,
+            input_policy: Policy {
+                access: QueueAccess::Protected,
+                fallback: Fallback::Queue,
+                lifetime: Lifetime::Retain,
+            },
+        })
+    }
+
+    /// The policy of inputs sent by [`prompt`](Self::prompt).
+    pub fn with_input_policy(mut self, policy: Policy) -> Self {
+        self.input_policy = policy;
+        self
+    }
+
     pub fn handle(&self) -> SessionHandle<H> {
         self.handle.clone()
+    }
+
+    /// The session's events so far and to come. They buffer until read.
+    pub fn events(&mut self) -> &mut AgentEvents<H> {
+        self.events.as_mut().expect("events until close")
     }
 
     /// Queues a prompt and waits for the reply of the run that consumes it.
@@ -352,36 +361,24 @@ impl<H: AgentHost> Agent<H> {
         }
     }
 
-    /// Stops accepting work, settles the active run, and flushes and joins
-    /// logging even if the driver failed. Background write errors surface here.
+    /// Stops accepting work, settles the active run, and waits for the
+    /// session to stop.
     pub async fn close(mut self) -> Result<SessionResult<H>, AgentError> {
         let _ = self.handle.post(Sourced {
             source: self.source.clone(),
             action: Shutdown,
         });
-        let result = self
-            .driver
+        self.events
             .take()
-            .expect("owned driver")
+            .expect("events until close")
+            .finish()
             .await
-            .map_err(|error| AgentError::Driver(error.to_string()));
-        let written = if let Some(log) = self.log.take() {
-            log.finish().await
-        } else {
-            Ok(())
-        };
-        let result = result?;
-        written?;
-        if let Some(error) = self.log_error.lock().take() {
-            return Err(error.into());
-        }
-        Ok(result)
     }
 }
 
 impl<H: AgentHost> Drop for Agent<H> {
     fn drop(&mut self) {
-        if self.driver.is_some() {
+        if self.events.is_some() {
             let _ = self.handle.post(Sourced {
                 source: self.source.clone(),
                 action: Shutdown,

@@ -2,7 +2,7 @@
 //! Run isolated with `timeout 120s cargo test --release -p cowork generation_profile
 //! -- --ignored --nocapture --test-threads=1`. The ignored test itself is opt-in.
 //! OLLAMA_API_BASE_URL selects the server (e.g. http://localhost:11435); model is
-//! qwen3.8:27b, run by the agent crate's managed `Agent`. No downloads, tools,
+//! qwen3.8:27b, run by an `agent` session. No downloads, tools,
 //! normal Cowork startup, statistics or persistence.
 //! COWORK_GENERATION_PROFILE_{HISTORY,VARIANT,REASONING,NUM_PREDICT} accept respectively
 //! 0/100/1000, short/markdown-long, true/false, 1..=256; defaults 1000,short,false,128.
@@ -37,7 +37,7 @@ use agent::{
     Agent, AgentDefinition, Entry, EventKind, Origin,
     model::{Content, ContentDelta, JsonObject, LanguageModel, Message, Reasoning, Thinking},
 };
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
     App, AppContext, Application, Bounds, Entity, Subscription, WindowBounds, WindowOptions, px,
     size,
@@ -418,22 +418,31 @@ fn generation_profile() {
                         };
                         let count = Arc::new(AtomicUsize::new(0));
                         let sender = sender.clone();
-                        let agent = Agent::builder(agent::Ollama::new(&base)?, definition)
+                        let (handle, mut events) = Agent::builder(agent::Ollama::new(&base)?, definition)
                             .without_dynamic_tools()
                             .sampling(agent::Sampling { max_output_tokens: None, ..Default::default() })
-                            .on_event(move |event| {
-                                let Some(event) = relayed(event) else { return };
-                                if count.fetch_add(1, Ordering::SeqCst) >= EVENT_CAP { return; }
+                            .spawn()?;
+                        let relay = tokio::spawn(async move {
+                            while let Some(event) = events.next().await {
+                                let Some(event) = relayed(event) else { continue };
+                                if count.fetch_add(1, Ordering::SeqCst) >= EVENT_CAP { continue; }
                                 let pending = producer_queued.fetch_add(1, Ordering::SeqCst) + 1;
                                 producer_max.fetch_max(pending, Ordering::SeqCst);
                                 let _ = sender.send(Update::Event(Instant::now(), Box::new(event)));
-                            })
-                            .build()
-                            .await?;
-                        let reply = tokio::time::timeout(Duration::from_secs(60), agent.prompt(PROMPT))
+                            }
+                        });
+                        let policy = agent::Policy {
+                            access: agent::QueueAccess::Protected,
+                            fallback: agent::Fallback::Queue,
+                            lifetime: agent::Lifetime::Retain,
+                        };
+                        let prompt = handle.run("user".into(), PROMPT.into(), agent::Delivery::Queue, policy);
+                        let reply = tokio::time::timeout(Duration::from_secs(60), prompt)
                             .await
                             .map_err(|_| anyhow::anyhow!("producer timeout (60s)"))??;
-                        agent.close().await?;
+                        // Closing the only handle stops the idle session, which ends the stream.
+                        drop(handle);
+                        relay.await?;
                         Ok::<_, anyhow::Error>(reply.message)
                     }.await;
                     let _ = sender.send(Update::Done(

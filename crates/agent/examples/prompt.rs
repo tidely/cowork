@@ -16,9 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let definition = AgentDefinition::new(LanguageModel::new("gemma4:e4b"))
         .instructions("You are a concise assistant. Answer in one or two sentences.")
         .thinking(Thinking::Disabled);
-    let agent = Agent::builder(Ollama::new("http://localhost:11434")?, definition)
-        .build()
-        .await?;
+    let agent = Agent::builder(Ollama::new("http://localhost:11434")?, definition).build()?;
 
     for question in [
         "What is the capital of Denmark?",
