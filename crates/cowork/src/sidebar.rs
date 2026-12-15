@@ -675,7 +675,7 @@ impl Cowork {
         };
         let can_write = thread.read(cx).can_edit_draft();
         self.end_opening();
-        self.selection_message_id = None;
+        self.comment_selection = None;
         self.main_stage = MainStage::Thread;
         self.follow_generation = true;
         self.timeline_scroll_handle.scroll_to_bottom();
@@ -775,7 +775,7 @@ impl Cowork {
         self.new_thread_draft = ThreadDraft::new(self.local_participant_id);
         self.thread_store
             .update(cx, |store, _| store.clear_active());
-        self.selection_message_id = None;
+        self.comment_selection = None;
         self.main_stage = MainStage::Thread;
         self.focus_composer(window, cx);
         cx.notify();

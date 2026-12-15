@@ -949,7 +949,7 @@ pub(crate) mod tests {
                                 .update(cx, |store, cx| assert!(store.activate(thread_id, cx)));
                             thread_store.clone()
                         },
-                        selection_message_id: None,
+                        comment_selection: None,
                         segment_text_views: HashMap::new(),
                         shown_segments: HashMap::new(),
                         render_generation: 0,

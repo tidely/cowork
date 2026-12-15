@@ -224,7 +224,7 @@ fn a_comment_past_its_line_highlights_into_the_next_segment(cx: &mut gpui::TestA
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assert_backslash_selection_creates_comment(
+fn assert_selection_creates_comment(
     cx: &mut gpui::TestAppContext,
     markdown: &'static str,
     expected_quote: &str,
@@ -271,18 +271,7 @@ fn assert_backslash_selection_creates_comment(
                     });
                 }))
                 .child(TextSelectionLayer)
-                .child(
-                    div()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.cowork.update(cx, |cowork, _| {
-                                    cowork.selection_message_id = Some(this.message_id);
-                                });
-                            }),
-                        )
-                        .children(content),
-                )
+                .children(content)
                 .child(Textarea::new(&self.composer))
         }
     }
@@ -437,6 +426,7 @@ fn assert_backslash_selection_creates_comment(
         else {
             panic!("typing with the selection should create an editable comment");
         };
+        assert_eq!(comment.reference.message_id, view.message_id);
         assert_eq!(comment.reference.quote, expected_quote);
         assert_eq!(comment.reference.range, expected_range);
         assert_eq!(comment.author, thread.draft().author);
@@ -491,36 +481,27 @@ fn assert_backslash_selection_creates_comment(
 }
 
 #[gpui::test]
-fn backslash_selections_create_comments_with_gpui_ranges(cx: &mut gpui::TestAppContext) {
+fn markdown_selections_create_comments_with_source_byte_ranges(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
-    assert_backslash_selection_creates_comment(
+    assert_selection_creates_comment(
         cx,
-        r"a\b",
-        r"a\b",
-        0..3,
+        "中 `é` ok",
+        "中 é ok",
+        0..11,
         false,
         None,
         1.,
         155.,
         None,
     );
-    assert_backslash_selection_creates_comment(
-        cx,
-        r"a\\b",
-        r"a\b",
-        0..4,
-        false,
-        None,
-        1.,
-        155.,
-        None,
-    );
+    assert_selection_creates_comment(cx, r"a\b", r"a\b", 0..3, false, None, 1., 155., None);
+    assert_selection_creates_comment(cx, r"a\\b", r"a\b", 0..4, false, None, 1., 155., None);
 }
 
 #[gpui::test]
 fn comments_can_target_agent_comment_replies(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
-    assert_backslash_selection_creates_comment(
+    assert_selection_creates_comment(
         cx,
         "Agent reply",
         "Agent reply",
@@ -538,7 +519,7 @@ fn creating_comment_immediately_before_existing_preserves_both_highlights(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(gpui_component::init);
-    assert_backslash_selection_creates_comment(
+    assert_selection_creates_comment(
         cx,
         "alpha beta gamma",
         "beta",
@@ -554,7 +535,7 @@ fn creating_comment_immediately_before_existing_preserves_both_highlights(
 #[gpui::test]
 fn comments_after_an_existing_comment_keep_original_source_offsets(cx: &mut gpui::TestAppContext) {
     cx.update(gpui_component::init);
-    assert_backslash_selection_creates_comment(
+    assert_selection_creates_comment(
         cx,
         "alpha beta gamma",
         "gamma",

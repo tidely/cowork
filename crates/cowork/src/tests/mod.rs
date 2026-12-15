@@ -239,7 +239,7 @@ fn test_cowork(
             }
             thread_store.clone()
         },
-        selection_message_id: None,
+        comment_selection: None,
         segment_text_views: HashMap::new(),
         shown_segments: HashMap::new(),
         render_generation: 0,

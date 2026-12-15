@@ -896,7 +896,7 @@ impl Cowork {
         self.thread_store.update(cx, |store, cx| {
             store.push_front_active(thread.clone(), cx);
         });
-        self.selection_message_id = None;
+        self.comment_selection = None;
         self.main_stage = MainStage::Thread;
         self.follow_generation = true;
         self.timeline_scroll_handle.scroll_to_bottom();
@@ -962,7 +962,7 @@ impl Cowork {
         if self.active_thread_id(cx) == Some(thread_id) {
             self.thread_store
                 .update(cx, |store, _| store.clear_active());
-            self.selection_message_id = None;
+            self.comment_selection = None;
         }
         cx.notify();
     }

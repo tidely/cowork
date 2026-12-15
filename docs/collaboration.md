@@ -178,6 +178,10 @@ are lost. This is accepted.
   comment) is selected creates a comment targeting that excerpt, with the typed
   character as its first content. Comments can target messages that are still
   generating, since streaming only appends to a message's source.
+- The Markdown view that reports a settled selection identifies its message.
+  At keydown Cowork reads the current source range, translating any selected
+  segments back to message offsets. This lets a reply own its selection even
+  when it shares a timeline row with the main response.
 - A comment's target is fixed at creation. Comments have no attachments;
   pasting files into a comment editor inserts only text.
 - Every participant sees every draft comment: highlighted in the target

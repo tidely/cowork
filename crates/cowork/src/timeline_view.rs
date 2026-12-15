@@ -215,25 +215,34 @@ impl Cowork {
         text_view: &Entity<TextViewState>,
         cx: &App,
     ) -> Option<Range<usize>> {
-        let segments = self
+        let Some(segments) = self
             .shown_segments
             .get(&thread_message_id)
             .and_then(|shown| shown.segments.as_deref())
-            .unwrap_or_default();
-        let mut selected_ranges = segments.iter().filter_map(|segment| {
-            let range = segment.state.read(cx).selected_source_range()?;
+        else {
+            let view = text_view.read(cx);
+            if view.is_parsing() {
+                return None;
+            }
+            return view.selected_source_range();
+        };
+        let mut combined: Option<Range<usize>> = None;
+        for segment in segments {
+            let view = segment.state.read(cx);
+            let Some(range) = view.selected_source_range() else {
+                continue;
+            };
+            if view.is_parsing() {
+                return None;
+            }
             let start = segment.source_range.start;
-            Some((range.start + start)..(range.end + start))
-        });
-        let first = selected_ranges.next();
-        let segmented = selected_ranges.fold(first, |combined, range| {
-            Some(match combined {
-                Some(combined) => combined.start.min(range.start)..combined.end.max(range.end),
+            let range = (range.start + start)..(range.end + start);
+            combined = Some(match combined {
+                Some(previous) => previous.start.min(range.start)..previous.end.max(range.end),
                 None => range,
-            })
-        });
-
-        segmented.or_else(|| text_view.read(cx).selected_source_range())
+            });
+        }
+        combined
     }
 
     pub(crate) fn begin_inline_comment(
@@ -242,14 +251,6 @@ impl Cowork {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active_thread_id(cx)
-            .and_then(|thread_id| self.thread_store.read(cx).loaded(thread_id, cx))
-            .is_some_and(|thread| !thread.read(cx).can_edit_draft())
-        {
-            return;
-        }
-
         if event.keystroke.modifiers.control
             || event.keystroke.modifiers.platform
             || event.keystroke.modifiers.function
@@ -262,50 +263,27 @@ impl Cowork {
         if initial_text.chars().all(char::is_control) {
             return;
         }
-        let quote = TextSelection::selected_text(window, cx).trim().to_string();
-        let (Some(thread_id), Some(preferred_message_id)) =
-            (self.active_thread_id(cx), self.selection_message_id)
-        else {
+        let Some((id, view)) = &self.comment_selection else {
             return;
         };
+        if self.active_thread_id(cx) != Some(id.thread_id) {
+            return;
+        }
+        let Some(view) = view.upgrade() else { return };
+        let Some(source_range) = self.selected_message_source_range(*id, &view, cx) else {
+            return;
+        };
+        let message_id = id.message_id;
+        let Some(thread) = self.thread_store.read(cx).loaded(id.thread_id, cx) else {
+            return;
+        };
+        if !thread.read(cx).can_edit_draft() {
+            return;
+        }
+        let quote = TextSelection::selected_text(window, cx).trim().to_string();
         if quote.is_empty() {
             return;
         }
-        let Some(thread) = self.thread_store.read(cx).loaded(thread_id, cx) else {
-            return;
-        };
-        let (message_id, source_range) =
-            {
-                let thread = thread.read(cx);
-                let mut targets =
-                    thread
-                        .timeline
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            TimelineMessage::Agent(message) => Some(
-                                std::iter::once((message.record.id, message.ui.text_view.clone()))
-                                    .chain(message.ui.comment_responses.iter().map(|response| {
-                                        (response.id, response.response_view.clone())
-                                    })),
-                            ),
-                            TimelineMessage::User(_) => None,
-                        })
-                        .flatten()
-                        .collect::<Vec<_>>();
-                targets.sort_by_key(|(message_id, _)| *message_id != preferred_message_id);
-                let Some(target) = targets.into_iter().find_map(|(message_id, text_view)| {
-                    let thread_message_id = ThreadMessageId {
-                        thread_id,
-                        message_id,
-                    };
-                    self.selected_message_source_range(thread_message_id, &text_view, cx)
-                        .map(|source_range| (message_id, source_range))
-                }) else {
-                    return;
-                };
-                target
-            };
-
         let draft_id = thread.read(cx).draft().id;
         let Some(comment_id) = self.update_draft(draft_id, cx, |draft| {
             let target = CommentTarget {
@@ -319,6 +297,7 @@ impl Cowork {
         }) else {
             return;
         };
+        self.comment_selection = None;
         TextSelection::clear(window, cx);
         self.focus_draft_editor(
             draft_id,
@@ -557,8 +536,30 @@ impl Cowork {
         }
     }
 
-    fn render_message_segment(segment: &MessageSegment, cx: &App) -> gpui::AnyElement {
-        Self::markdown_view(&segment.state, cx)
+    // The settled view identifies the message even for a reply nested in
+    // another agent row. Read its live range at keydown, after any reflow.
+    fn commentable_markdown(
+        owner: &gpui::WeakEntity<Self>,
+        id: ThreadMessageId,
+        state: &Entity<TextViewState>,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let owner = owner.clone();
+        let view = state.downgrade();
+        Self::markdown_view(state, cx)
+            .on_selection_change(move |selection, _, cx| {
+                _ = owner.update(cx, |this, _| {
+                    if selection.is_some_and(|s| s.source_range.is_some()) {
+                        this.comment_selection = Some((id, view.clone()));
+                    } else if this
+                        .comment_selection
+                        .as_ref()
+                        .is_some_and(|(_, selected)| *selected == view)
+                    {
+                        this.comment_selection = None;
+                    }
+                });
+            })
             .w_full()
             .into_any_element()
     }
@@ -567,6 +568,7 @@ impl Cowork {
     /// `required` they do not place.
     fn render_segments(
         &self,
+        id: ThreadMessageId,
         segments: &[MessageSegment],
         comments: &[&UserComment],
         required: &[Uuid],
@@ -575,7 +577,12 @@ impl Cowork {
         let mut content = Vec::new();
         let mut placed = HashSet::new();
         for segment in segments {
-            content.push(Self::render_message_segment(segment, cx));
+            content.push(Self::commentable_markdown(
+                &self.weak,
+                id,
+                &segment.state,
+                cx,
+            ));
             for id in &segment.comments {
                 if let Some(comment) = comments.iter().find(|comment| comment.id == *id) {
                     placed.insert(*id);
@@ -703,7 +710,7 @@ impl Cowork {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.selection_message_id = None;
+                    this.comment_selection = None;
                     this.timeline_focus_handle.focus(window, cx);
                 }),
             )
@@ -1278,12 +1285,10 @@ impl Cowork {
             .collect::<Vec<_>>();
         anchored_comments.sort_by_key(|comment| comment.reference.range.start);
 
+        let owner = self.weak.clone();
         let whole = |cx: &App| {
-            (!text.is_empty()).then(|| {
-                Self::markdown_view(text_view, cx)
-                    .w_full()
-                    .into_any_element()
-            })
+            (!text.is_empty())
+                .then(|| Self::commentable_markdown(&owner, thread_message_id, text_view, cx))
         };
         if anchored_comments.is_empty() {
             self.shown_segments.remove(&thread_message_id);
@@ -1375,7 +1380,13 @@ impl Cowork {
             .pending_since
             .is_some_and(|since| since.elapsed() >= SEGMENT_PARSE_TIMEOUT);
         if parsed || timed_out {
-            let content = self.render_segments(&segments, &anchored_comments, &placed_comments, cx);
+            let content = self.render_segments(
+                thread_message_id,
+                &segments,
+                &anchored_comments,
+                &placed_comments,
+                cx,
+            );
             let shown = self
                 .shown_segments
                 .get_mut(&thread_message_id)
@@ -1394,7 +1405,9 @@ impl Cowork {
         // append its focused editor after the whole response while parsing:
         // that would scroll the timeline away from the quoted text.
         match previous {
-            Some(previous) => self.render_segments(&previous, &anchored_comments, &[], cx),
+            Some(previous) => {
+                self.render_segments(thread_message_id, &previous, &anchored_comments, &[], cx)
+            }
             None => whole(cx).into_iter().collect(),
         }
     }
@@ -1430,12 +1443,6 @@ impl Cowork {
             .items_start()
             .gap_2()
             .px_2()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, _| {
-                    this.selection_message_id = Some(response_id);
-                }),
-            )
             .child(
                 // As tall as the first line, so the icon centers on it.
                 div()
@@ -1655,12 +1662,6 @@ impl Cowork {
         content.extend(failure.map(IntoElement::into_any_element));
         div()
             .id(format!("timeline-run-{message_id}"))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, _| {
-                    this.selection_message_id = Some(message_id);
-                }),
-            )
             .w_full()
             .flex()
             .items_start()

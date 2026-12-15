@@ -184,7 +184,7 @@ impl Cowork {
         if self.active_thread_id(cx) == Some(thread_id) {
             self.thread_store
                 .update(cx, |store, _| store.clear_active());
-            self.selection_message_id = None;
+            self.comment_selection = None;
             if self.main_stage == MainStage::Thread {
                 self.focus_composer(window, cx);
             }

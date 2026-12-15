@@ -204,7 +204,7 @@ impl Cowork {
                     .unwrap_or(false)
             });
             if requested {
-                self.selection_message_id = None;
+                self.comment_selection = None;
                 self.follow_generation = true;
             }
             return;
@@ -225,7 +225,7 @@ impl Cowork {
             },
             cx,
         ) {
-            self.selection_message_id = None;
+            self.comment_selection = None;
             self.follow_generation = true;
             self.timeline_scroll_handle.scroll_to_bottom();
             // Whoever was typing in a submitted item continues at the draft
