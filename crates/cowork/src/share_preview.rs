@@ -6,7 +6,7 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, App, Context, FontWeight, QuitMode, Render, SharedString, Window, WindowBounds,
+    AnyElement, App, Context, FontWeight, Render, SharedString, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
 use gpui_component::{ActiveTheme as _, Root};
@@ -37,15 +37,11 @@ pub fn run() -> anyhow::Result<()> {
                 }),
                 ..Default::default()
             };
-            if let Err(error) = cx.open_window(options, |window, cx| {
+            let opening = cx.open_window(options, |window, cx| {
                 let preview = cx.new(|_| SharePreview::new());
                 cx.new(|cx| Root::new(preview, window, cx))
-            }) {
-                eprintln!("failed to open the share preview: {error}");
-                cx.quit();
-            }
-            cx.set_quit_mode(QuitMode::LastWindowClosed);
-            cx.activate(true);
+            });
+            crate::finish_startup(opening, "the share preview", cx);
         });
     Ok(())
 }

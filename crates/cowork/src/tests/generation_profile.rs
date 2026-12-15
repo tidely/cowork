@@ -179,10 +179,10 @@ impl Fixture {
         cx: &mut App,
         runtime: tokio::runtime::Handle,
         history: usize,
-        response: &str,
-    ) -> anyhow::Result<Self> {
+        response: &'static str,
+    ) -> gpui::Task<anyhow::Result<Self>> {
         let thread_id = Uuid::new_v4();
-        let mut fixture = None;
+        let (sender, receiver) = futures::channel::oneshot::channel();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -191,7 +191,7 @@ impl Fixture {
             ))),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             let messages = timeline(history, response, cx);
             let thread = cx
                 .new(|_| test_thread(thread_id, messages, ThreadDraft::new(ParticipantId::new())));
@@ -206,7 +206,7 @@ impl Fixture {
             let subscription =
                 bench.update(cx, |_, cx| cx.observe(&cowork, |_, _, cx| cx.notify()));
             let root = cx.new(|cx| Root::new(bench.clone(), window, cx));
-            fixture = Some(Self {
+            let _ = sender.send(Self {
                 bench,
                 cowork,
                 thread,
@@ -215,9 +215,13 @@ impl Fixture {
                 _stage_updates: subscription,
             });
             root
-        })?;
-        cx.activate(true);
-        Ok(fixture.expect("window fixture"))
+        });
+        cx.spawn(async move |cx| {
+            opening.await?;
+            let fixture = receiver.await?;
+            cx.update(|cx| cx.activate(true));
+            Ok(fixture)
+        })
     }
     fn emit(&self, event: HostMessage, stats: &mut Stats, cx: &mut App) {
         let start = Instant::now();
@@ -377,12 +381,10 @@ fn generation_profile() {
             }
         }).detach();
         let response = if variant == "short" { SHORT } else { LONG };
-        let fixture = match Fixture::open(cx, runtime.clone(), history, response) {
-            Ok(fixture) => fixture,
-            Err(error) => { control.borrow_mut().stop(Err(format!("open fixture: {error:#}"))); cx.quit(); return; }
-        };
+        let opening = Fixture::open(cx, runtime.clone(), history, response);
         cx.spawn(async move |cx| {
             let run = AssertUnwindSafe(async {
+                let fixture = opening.await?;
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 if control.borrow().finished { return Ok::<_, anyhow::Error>(()); }
                 let (draws_before, phases_before) = cx.update(|cx| {

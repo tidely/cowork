@@ -7,8 +7,8 @@ use agent::model::ToolCall;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, IntoElement, Pixels, QuitMode, Render,
-    SharedString, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, Pixels, Render, SharedString,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use gpui_component::{ActiveTheme as _, Root};
 use sandbox::{Access, RunCommand};
@@ -23,13 +23,8 @@ pub fn run() -> anyhow::Result<()> {
         .with_assets(crate::assets::Assets)
         .run(|cx: &mut App| {
             crate::init_app(cx);
-            if let Err(error) = open(cx) {
-                eprintln!("failed to open the component preview: {error}");
-                cx.quit();
-                return;
-            }
-            cx.set_quit_mode(QuitMode::LastWindowClosed);
-            cx.activate(true);
+            let opening = open(cx);
+            crate::finish_startup(opening, "the component preview", cx);
         });
     Ok(())
 }
@@ -37,7 +32,7 @@ pub fn run() -> anyhow::Result<()> {
 const MODES: [ProjectMode; 3] = [ProjectMode::Read, ProjectMode::Write, ProjectMode::Network];
 const SPACING: Pixels = px(24.);
 
-fn open(cx: &mut App) -> anyhow::Result<()> {
+fn open(cx: &mut App) -> gpui::Task<anyhow::Result<gpui::WindowHandle<Root>>> {
     let options = WindowOptions {
         // Fullscreen, so that the grid shows as many states at once as fit.
         window_bounds: Some(WindowBounds::Fullscreen(gpui::Bounds::centered(
@@ -63,8 +58,7 @@ fn open(cx: &mut App) -> anyhow::Result<()> {
                 .collect(),
         });
         cx.new(|cx| Root::new(preview, window, cx))
-    })?;
-    Ok(())
+    })
 }
 
 struct ComponentPreview {
@@ -359,17 +353,13 @@ pub fn run_compaction() -> anyhow::Result<()> {
                 }),
                 ..Default::default()
             };
-            if let Err(error) = cx.open_window(options, |window, cx| {
+            let opening = cx.open_window(options, |window, cx| {
                 let preview = cx.new(|_| CompactionPreview {
                     settings: Default::default(),
                 });
                 cx.new(|cx| Root::new(preview, window, cx))
-            }) {
-                eprintln!("failed to open compaction preview: {error}");
-                cx.quit();
-            }
-            cx.set_quit_mode(QuitMode::LastWindowClosed);
-            cx.activate(true);
+            });
+            crate::finish_startup(opening, "compaction preview", cx);
         });
     Ok(())
 }
@@ -474,15 +464,11 @@ pub fn run_turn_navigation() -> anyhow::Result<()> {
                 }),
                 ..Default::default()
             };
-            if let Err(error) = cx.open_window(options, |window, cx| {
+            let opening = cx.open_window(options, |window, cx| {
                 let preview = cx.new(|_| TurnNavigationPreview::new());
                 cx.new(|cx| Root::new(preview, window, cx))
-            }) {
-                eprintln!("failed to open the turn navigation preview: {error}");
-                cx.quit();
-            }
-            cx.set_quit_mode(QuitMode::LastWindowClosed);
-            cx.activate(true);
+            });
+            crate::finish_startup(opening, "the turn navigation preview", cx);
         });
     Ok(())
 }

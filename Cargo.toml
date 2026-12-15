@@ -52,11 +52,11 @@ async-channel = "2"
 # Only for `rrule`'s types, in `scheduled_task::custom_rule`; Cowork uses `jiff`.
 chrono = { version = "0.4", default-features = false }
 
-# Must match the GPUI snapshot gpui-kit pins.
-gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui-base = "0.12.0"
-gpui-component = "0.12.0"
-gpui-kit-assets = "0.12.0"
+# Must match the GPUI release gpui-kit pins.
+gpui = "=0.3.0"
+gpui-base = "~1.0"
+gpui-component = "~1.0"
+gpui-kit-assets = "~1.0"
 image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",
@@ -66,7 +66,7 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
 ] }
 jiff = { version = "1", features = ["serde"] }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = [
+gpui_platform = { version = "=0.3.0", features = [
     "font-kit",
     "wayland",
     "x11",
@@ -74,7 +74,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features =
 ] }
 # GPUI's wgpu renderer, pinned with `gpui_platform`; its headless renderer draws
 # `cowork`'s UI screenshots on every platform.
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.15" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 futures = "0.3"
 # Parses HTTP-date `Retry-After` values in the provider clients.
 httpdate = "1"

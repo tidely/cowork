@@ -883,7 +883,7 @@ pub fn run() -> anyhow::Result<()> {
                 ..TitleBar::window_options()
             };
 
-            if let Err(error) = cx.open_window(window_options, move |window, cx| {
+            let opening = cx.open_window(window_options, move |window, cx| {
                 let tokio_handle = tokio_handle.clone();
                 let sandboxes = sandboxes.clone();
                 let thread_store = cx.new(|_| ThreadStore::default());
@@ -985,11 +985,8 @@ pub fn run() -> anyhow::Result<()> {
                 // App activation alone does not focus a window on every platform.
                 window.activate_window();
                 root
-            }) {
-                eprintln!("failed to open Cowork window: {error}");
-                cx.quit();
-                return;
-            }
+            });
+            crate::finish_startup(opening, "Cowork window", cx);
 
             if let Some(root) = ephemeral_root.clone() {
                 // An ephemeral instance's scratch folders are for this run only.
@@ -1003,8 +1000,6 @@ pub fn run() -> anyhow::Result<()> {
                 })
                 .detach();
             }
-            cx.set_quit_mode(QuitMode::LastWindowClosed);
-            cx.activate(true);
         });
 
     Ok(())
@@ -1021,6 +1016,27 @@ fn command_environment() -> sandbox::EnvironmentSource {
     } else {
         sandbox::EnvironmentSource::Process
     }
+}
+
+fn finish_startup(
+    opening: gpui::Task<anyhow::Result<gpui::WindowHandle<Root>>>,
+    name: &'static str,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| match result {
+            Ok(_) => {
+                cx.set_quit_mode(QuitMode::LastWindowClosed);
+                cx.activate(true);
+            }
+            Err(error) => {
+                eprintln!("failed to open {name}: {error}");
+                cx.quit();
+            }
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]
