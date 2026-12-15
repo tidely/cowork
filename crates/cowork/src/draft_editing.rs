@@ -230,9 +230,13 @@ impl Cowork {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let (value, selection) = {
+        let (value, selection, reversed) = {
             let editor = editor.read(cx);
-            (editor.value(), editor.selected_range())
+            (
+                editor.value(),
+                editor.selected_range(),
+                editor.is_selection_reversed(),
+            )
         };
         let Some(edit) = TextEdit::diff(&value, text) else {
             return true;
@@ -248,7 +252,7 @@ impl Cowork {
         // keeps undo from reverting anyone else's edits.
         editor.update(cx, |editor, cx| {
             editor.set_value(SharedString::from(text), window, cx);
-            editor.set_selected_range(selection, cx);
+            editor.set_selected_range_with_direction(selection, reversed, cx);
         });
         true
     }
@@ -1026,6 +1030,24 @@ pub(crate) mod tests {
                 thread.apply_for_test(protocol::HostMessage::DefaultPeerModeChanged(mode), cx);
             });
         }
+    }
+
+    #[gpui::test]
+    fn remote_insert_preserves_the_active_end_of_a_backwards_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = EditorTestApp::start(cx);
+        app.cx.update(|window, cx| {
+            let editor = cx.new(|cx| TextareaState::new(window, cx));
+            editor.update(cx, |editor, cx| {
+                editor.set_value("a中b", window, cx);
+                editor.set_selected_range_with_direction(1..4, true, cx);
+            });
+            assert!(Cowork::show_text(&editor, "🙂a中b", window, cx));
+            let editor = editor.read(cx);
+            assert_eq!(editor.selected_range(), 5..8);
+            assert!(editor.is_selection_reversed());
+        });
     }
 
     #[gpui::test]
