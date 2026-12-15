@@ -12,6 +12,20 @@ fn copied_endpoint_id_is_accepted_by_join_input() {
 }
 
 #[gpui::test]
+fn finishing_a_join_leaves_a_newer_dialog_open(cx: &mut gpui::TestAppContext) {
+    use gpui_component::WindowExt as _;
+    let (cowork, _runtime, cx) = composer_test_cowork(cx);
+    cx.update(|window, cx| {
+        cowork.update(cx, |cowork, cx| cowork.open_join_dialog(window, cx));
+        let newer = window.open_dialog(cx, |dialog, _, _| dialog);
+        cowork.update(cx, |cowork, cx| cowork.finish_join(window, cx));
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog_by_id(newer, cx);
+        assert!(!window.has_active_dialog(cx));
+    });
+}
+
+#[gpui::test]
 fn collaborators_receive_the_draft_and_edit_it_live(cx: &mut gpui::TestAppContext) {
     let mut session = Collaboration::start(cx);
     let collaborator_thread = session.collaborator_thread().expect("joined");

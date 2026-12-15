@@ -610,6 +610,9 @@ impl Cowork {
     }
 
     pub(crate) fn open_join_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.join_dialog.is_some() {
+            return;
+        }
         let endpoint_token = cx.new(|cx| InputState::new(window, cx).placeholder("Paste the link"));
         let join_dialog = cx.new(|_| JoinDialog {
             endpoint_token: endpoint_token.clone(),
@@ -619,7 +622,7 @@ impl Cowork {
         let input_subscription =
             cx.subscribe(&endpoint_token, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if let Some(dialog) = &this.join_dialog {
+                    if let Some((_, dialog)) = &this.join_dialog {
                         dialog.update(cx, |dialog, _| {
                             if matches!(dialog.status, JoinStatus::Failed(_)) {
                                 dialog.status = JoinStatus::Idle;
@@ -632,10 +635,10 @@ impl Cowork {
         join_dialog.update(cx, |dialog, _| {
             dialog._input_subscription = Some(input_subscription);
         });
-        self.join_dialog = Some(join_dialog.clone());
+        let state = join_dialog.clone();
 
         let cowork = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let id = window.open_dialog(cx, move |dialog, _, cx| {
             let join_state = join_dialog.read(cx);
             let joining = matches!(join_state.status, JoinStatus::Joining);
             let has_endpoint_id_length =
@@ -719,6 +722,7 @@ impl Cowork {
                         )
                 })
         });
+        self.join_dialog = Some((id, state));
         endpoint_token.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -740,7 +744,7 @@ impl Cowork {
     }
 
     fn join_shared_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.join_dialog.clone() else {
+        let Some((_, dialog)) = self.join_dialog.clone() else {
             return;
         };
         if matches!(dialog.read(cx).status, JoinStatus::Joining) {
@@ -825,9 +829,7 @@ impl Cowork {
                 _connection: connection,
             };
             let mirrored = this.update(cx, move |this, cx| {
-                let thread_id = this.mirror_thread(welcome, host, Some(link), cx)?;
-                this.join_dialog = None;
-                Ok::<_, anyhow::Error>(thread_id)
+                this.mirror_thread(welcome, host, Some(link), cx)
             });
             match mirrored {
                 Ok(Ok(_)) => {}
@@ -842,10 +844,16 @@ impl Cowork {
                 Err(_) => return,
             }
             _ = cx.update_window(window_handle, |_, window, cx| {
-                window.close_dialog(cx);
+                _ = this.update(cx, |this, cx| this.finish_join(window, cx));
             });
         })
         .detach();
+    }
+
+    pub(crate) fn finish_join(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some((id, _)) = self.join_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+        }
     }
 
     /// Opens a joined thread: builds its mirror from the host's welcome,

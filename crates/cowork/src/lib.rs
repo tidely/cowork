@@ -167,7 +167,7 @@ struct Cowork {
     shown_segments: HashMap<ThreadMessageId, ShownSegments>,
     render_generation: u64,
     copied_endpoint_id: Option<Uuid>,
-    join_dialog: Option<Entity<JoinDialog>>,
+    join_dialog: Option<(gpui_component::dialog::DialogId, Entity<JoinDialog>)>,
     main_stage: MainStage,
     stage_before_settings: MainStage,
     opening_stage: opening::OpeningStage,
