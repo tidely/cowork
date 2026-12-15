@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_base::{GlobalState, Textarea, input::TextareaState};
 use gpui_component::{
-    ActiveTheme, Disableable as _, Icon, Selectable as _, Sizable as _,
+    ActiveTheme, Disableable as _, Icon, Selectable as _, Sizable as _, ThemeStyled as _,
     attachment::Attachment,
     button::{Button, ButtonVariants as _},
     combobox::Combobox,
@@ -304,6 +304,7 @@ impl Cowork {
         let context_indicator =
             has_model.then(|| self.render_context_indicator(active_thread.as_ref(), cx));
 
+        let picker_focus = self.model_picker.focus_handle(cx);
         let model_picker = div()
             .id("model-picker-container")
             .debug_selector(|| "model-picker".to_owned())
@@ -326,7 +327,7 @@ impl Cowork {
                     .appearance(false)
                     .small()
                     .p_0()
-                    .render_trigger(move |trigger, _, cx| {
+                    .render_trigger(move |trigger, window, cx| {
                         let selected_model = trigger.selection().first().map(|(_, model)| model);
                         let title = selected_model
                             .map(LanguageModel::title)
@@ -334,14 +335,30 @@ impl Cowork {
                         let provider = selected_model.map(|model| model.model.provider);
                         let unavailable = selected_model.is_some_and(|model| !model.available);
 
-                        div().h_full().flex().items_center().child(
+                        let label = match provider {
+                            Some(provider) if unavailable => format!("Model, {title}, {}, unavailable", provider.label()),
+                            Some(provider) => format!("Model, {title}, {}", provider.label()),
+                            None => "Select a model".to_owned(),
+                        };
+
+                        // The combobox owns keyboard navigation. Its custom trigger
+                        // should show that focus without adding a second Tab stop.
+                        let show_focus = can_change_model
+                            && !trigger.is_open()
+                            && picker_focus.is_focused(window)
+                            && window.last_input_was_keyboard();
+                        let trigger_container = div().h_full().flex().items_center()
+                            .when(show_focus, |this| this.rounded_md().focus_ring_style(window, cx));
+                        trigger_container.child(
                             Button::new("model-picker-trigger")
                                 .debug_selector(|| "model-picker-trigger".to_owned())
                                 .ghost()
                                 .small()
                                 .disabled(!can_change_model)
                                 .selected(trigger.is_open())
-                                .accessibility_label(title.clone())
+                                .tab_stop(false)
+                                .aria_expanded(trigger.is_open())
+                                .accessibility_label(label)
                                 .flex_none()
                                 .px_1p5()
                                 .when(unavailable, |this| this.tooltip(UNAVAILABLE_MODEL_TOOLTIP))

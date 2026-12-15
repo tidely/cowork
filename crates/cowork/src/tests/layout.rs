@@ -187,6 +187,8 @@ fn the_model_picker_opens_from_its_button_not_the_gap(cx: &mut gpui::TestAppCont
         cowork.model_picker.read(cx).query(cx).is_empty()
     }));
 
+    use gpui::Focusable as _;
+    let picker_focus = cowork.read_with(cx, |cowork, cx| cowork.model_picker.focus_handle(cx));
     cx.simulate_click(trigger.center(), gpui::Modifiers::none());
     cx.simulate_input("qwen");
     cx.run_until_parked();
@@ -194,6 +196,17 @@ fn the_model_picker_opens_from_its_button_not_the_gap(cx: &mut gpui::TestAppCont
         cowork.read_with(cx, |cowork, cx| cowork.model_picker.read(cx).query(cx)),
         "qwen"
     );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| picker_focus.is_focused(window)));
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let search = cowork.read(cx).model_picker.focus_handle(cx);
+        assert_ne!(picker_focus, search);
+        assert!(search.is_focused(window));
+    });
 }
 
 #[gpui::test]
